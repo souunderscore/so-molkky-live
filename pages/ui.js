@@ -273,5 +273,6 @@
     document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&!busy)restoreConnection();});
     window.addEventListener('pageshow',e=>{if(e.persisted&&!busy)restoreConnection();});
   }
-  showStep(1);renderConnection(client.state());setInterval(()=>{renderConnection(client.state());if(!client.state().connected)$('recoveryPanel').hidden=true;else if(!client.state().active)refreshRecovery()},5000);
+  showStep(1);renderConnection(client.state());setInterval(()=>{renderConnection(client.state());if(!client.state().connected)$('recoveryPanel').hidden=true;else if(!server&&!client.state().active)refreshRecovery()},5000);
+  if(server)setInterval(()=>{if(document.visibilityState==='visible'&&!busy&&client.state().connected&&!client.state().active)refreshRecovery()},60000);
 })();
