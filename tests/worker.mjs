@@ -86,6 +86,12 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   const session=()=>worker.fetch(new Request(origin+'/auth/session',{headers:{'X-SO-Live':'1',Cookie:sessionCookie}}),cfg);
   assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
   assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
+  const testEnv={...cfg,TEST_ONLY:'1'};
+  const rejectExisting=await worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts?id=abcdefghijk',{method:'DELETE',headers:{...headers,Cookie:sessionCookie}}),testEnv);
+  assert.equal(rejectExisting.status,403);
+  const deniedBody=makeBody('Existing production title');
+  const rejectCreate=await worker.fetch(new Request(origin+'/api/reservations/create',{method:'POST',headers:{...headers,Cookie:sessionCookie,'Content-Type':'application/json'},body:JSON.stringify({requestId:'request00000002',body:deniedBody})}),testEnv);
+  assert.equal(rejectCreate.status,403);
   const logout=await worker.fetch(new Request(origin+'/auth/logout',{method:'POST',headers:{...headers,Cookie:sessionCookie}}),cfg);
   assert.equal(logout.status,200);assert.equal((await (await session()).json()).connected,false);
  }finally{globalThis.fetch=realFetch;db.raw.close();}
@@ -108,4 +114,18 @@ test('direct identity checks audience, issuer, nonce, expiration and token bindi
  assert.equal((await directGoogleIdentity(mockId(base),'client','nonce','access')).sub,'subject');
  for(const changes of [{aud:'wrong'},{iss:'https://wrong.example'},{nonce:'wrong'},{exp:now-1},{azp:'wrong'},{at_hash:'wrong'}])await assert.rejects(directGoogleIdentity(mockId({...base,...changes}),'client','nonce','access'));
  await assert.rejects(directGoogleIdentity(mockId(base,'none'),'client','nonce','access'));
+});
+
+import {testApp} from '../worker/test-app.mjs';
+test('test application serves same-origin assets and gates private creates',async()=>{
+ const app=testApp({'/index.html':{type:'text/html',content:'test'},'/app.css':{type:'text/css',content:'body{}'}});
+ assert.equal(await (await app.fetch(new Request(origin+'/'),{})).text(),'test');
+ assert.equal((await app.fetch(new Request(origin+'/missing'),{})).status,404);
+ const db=database(), body=makeBody('【SÖ Liveテスト】Mock');
+ body.status.privacyStatus='public';
+ const call=async()=>{throw Error('Unexpected API call');};
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:'request00000001',body}),db,'channel',call,true)).status,403);
+ body.status.privacyStatus='private';
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:'request00000001',body}),db,'channel',async()=>Response.json({id:'abcdefghijk'}),true)).status,200);
+ db.raw.close();
 });
