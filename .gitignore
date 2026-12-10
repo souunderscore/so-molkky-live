@@ -9,3 +9,5 @@ dist/
 
 worker-dist/
 test-worker-dist/
+
+release-worker-dist/
