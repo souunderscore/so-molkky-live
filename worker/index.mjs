@@ -30,9 +30,22 @@ async function open(env,value,id){
   const [iv,data]=value.split('.');
   return JSON.parse(dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(iv),additionalData:enc.encode(id)},await key(env),unb64(data))));
 }
+class TokenTransportError extends Error {
+  constructor(code){super(code);this.code=code;}
+}
 async function googleToken(env,params){
-  const res=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,client_secret:env.GOOGLE_CLIENT_SECRET,...params}),redirect:'error'});
-  const data=await res.json();
+  const body=new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID.trim(),client_secret:env.GOOGLE_CLIENT_SECRET.trim(),...params}).toString();
+  let res;
+  try{
+    // Send a literal form-encoded string and reject redirects without forwarding credentials.
+    res=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json'},body,redirect:'manual',signal:AbortSignal.timeout(20000)});
+  }catch(e){
+    throw new TokenTransportError(e?.name==='TimeoutError'||e?.name==='AbortError'?'token_timeout':'token_network');
+  }
+  if(res.status>=300&&res.status<400)throw new TokenTransportError('token_redirect');
+  let data;
+  try{data=await res.json();}catch{throw new TokenTransportError('token_non_json_'+res.status);}
+  if(!data||typeof data!=='object')throw new TokenTransportError('token_invalid_response');
   return {ok:res.ok,data};
 }
 async function bearerJson(url,token){
@@ -97,7 +110,7 @@ async function callback(req,env,url){
     const response=redirect('/',true);
     response.headers.append('Set-Cookie',cookie(SESSION,sid,TTL));
     return response;
-  }catch{return fail(stage+'_error');}
+  }catch(e){return fail(stage==='token'&&e instanceof TokenTransportError?e.code:stage+'_error');}
 }
 async function load(req,env){
   const sid=readCookie(req,SESSION);
