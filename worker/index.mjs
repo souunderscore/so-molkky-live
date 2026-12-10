@@ -1,4 +1,5 @@
 // Same-origin backend for SÖ Live. Google tokens never leave this Worker.
+import {ledger,markDeleted,markUpdated} from './reservations.mjs';
 const SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
 const SESSION = '__Host-so_live_session', STATE = '__Host-so_live_oauth';
 const TTL = 30 * 86400, FLOW_TTL = 600;
@@ -146,6 +147,10 @@ async function proxy(req,env,url,s){
     const next={...s.value,accessExpires:0};
     await env.DB.prepare('UPDATE sessions SET encrypted=? WHERE id=? AND encrypted=?').bind(await seal(env,next,s.id),s.id,s.row.encrypted).run();
   }
+  if(response.ok&&url.pathname==='/api/youtube/liveBroadcasts'){
+    if(req.method==='DELETE')await markDeleted(env.DB,s.value.channel.id,url.searchParams.get('id'));
+    if(req.method==='PUT')await markUpdated(env.DB,s.value.channel.id,await response.clone().json());
+  }
   return new Response(response.body,{status:response.status,headers:{...safeHeaders,'Content-Type':'application/json; charset=utf-8'}});
 }
 export default {async fetch(req,env){
@@ -169,6 +174,12 @@ export default {async fetch(req,env){
       return json({connected:true,channel:s.value.channel,expiresAt:s.row.expires_at*1000});
     }
     if(!s)return problem('Googleへの再接続が必要です',401);
+    if(path.startsWith('/api/reservations/')){
+      const token=await access(env,s);
+      if(!token)return problem('Googleへの再接続が必要です',401);
+      return await ledger(req,env.DB,s.value.channel.id,(target,init)=>fetch(target,{...init,headers:{...init.headers,Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(30000)}));
+    }
+    if(path==='/api/youtube/liveBroadcasts'&&req.method==='POST')return problem('予約作成は共有記録経由で行ってください',403);
     if(path.startsWith('/api/youtube/'))return await proxy(req,env,url,s);
     return problem('未対応の操作です',404);
   }catch{return problem('認証または通信処理に失敗しました。時間をおいて再試行してください',503);}
