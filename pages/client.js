@@ -76,6 +76,13 @@
         throw e;
       } finally { root.clearTimeout(timer); }
     }
+    async function ledgerRequest(ctx,path,body){
+      assertSession(ctx);
+      const response=await fetcher('/api/reservations/'+path,{method:body===undefined?'GET':'POST',headers:{'X-SO-Live':'1',...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(40000)});
+      const data=await response.json();
+      if(!response.ok){if(response.status===401&&session===ctx){session=null;changed();}throw Error(data.error?.message||'予約処理に失敗しました。登録結果を確認してください');}
+      return data;
+    }
     async function serverRequest(path, method = 'GET') {
       const response = await fetcher(path, {method, headers:{'X-SO-Live':'1'}, credentials:'same-origin', cache:'no-store', redirect:'error'});
       if (!response.ok) throw Error('Google連携を確認できませんでした。通信や設定を確認してください');
@@ -213,6 +220,14 @@
     async function create(ctx, input) {
       const body = validate(input), fingerprint = JSON.stringify(body), k = key(ctx, input.requestId);
       if (input.thumbnail) thumbnailBytes(input.thumbnail);
+      if(server){
+        const result=await ledgerRequest(ctx,'create',{requestId:requestId(input.requestId),body});
+        if(input.thumbnail){
+          try{await thumbnail(ctx,result.id,input.thumbnail);result.thumbnailState='ok';}
+          catch(e){result.thumbnailState='error';result.thumbnailError=e.message;}
+        }
+        return result;
+      }
       return locked(ctx, async () => {
         let record = read(k, null);
         if (record?.state === 'pending') throw Error('前回の登録結果が不明です。画面上部の「登録結果の確認」で確認してください');
@@ -301,8 +316,9 @@
         return { deleted: true, id };
       },
       async replaceBroadcastThumbnail(ctx, input) { const b = await get(ctx, input.id); waiting(b); await thumbnail(ctx, b.id, input.thumbnail); return { ok: true }; },
-      getUncertainRecords: ctx => uncertainRecords(ctx),
+      getUncertainRecords: ctx => server?ledgerRequest(ctx,'pending'):uncertainRecords(ctx),
       async resolveUncertain(ctx, input) {
+        if(server)return ledgerRequest(ctx,'resolve',input);
         return locked(ctx, async () => {
           const k = key(ctx, input.requestId), r = read(k, null);
           if (r?.state !== 'pending') throw Error('確認待ちの記録がありません');
@@ -312,6 +328,7 @@
         });
       },
       async clearUncertain(ctx, input) {
+        if(server)return ledgerRequest(ctx,'clear',input);
         if (input.confirmedAbsent !== true) throw Error('YouTube Studioで未登録を確認してください');
         return locked(ctx, async () => { const k = key(ctx, input.requestId); if (read(k, null)?.state !== 'pending') throw Error('確認待ちの記録がありません'); storage.removeItem(k); return { cleared: true }; });
       }
