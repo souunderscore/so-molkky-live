@@ -10,6 +10,7 @@
   let lastChannel = null, recoverySignature = '', recoveryLoading = false;
   const uid = () => 'ls' + crypto.randomUUID().replaceAll('-', '');
   const server = !!document.querySelector('meta[name="so-live-server"]');
+  const testOnly = !!document.querySelector('meta[name="so-live-test"]');
   const client = LiveSchedulerPages.createClient({ onState: renderConnection, server });
   window.liveSchedulerPages = client;
   const message = (id, text, error = false) => { $(id).textContent = text; $(id).className = error ? 'error' : 'muted'; };
