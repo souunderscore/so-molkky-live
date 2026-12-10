@@ -268,7 +268,7 @@
     $('oauthClientId').hidden=true;
     const restoreConnection=()=>client.restore().then(()=>{if(client.state().connected){refreshRecovery();if(view==='manage'&&!channel.length&&!busy)refreshManage();}}).catch(e=>message('connectionStatus',e.message,true));
     const authResult=new URL(location.href).searchParams.get('auth');
-    if(authResult){history.replaceState(null,'',location.pathname);message('connectionStatus','Google連携に失敗しました。接続するアカウント・チャンネルと設定を確認してください。',true);}
+    if(authResult){history.replaceState(null,'',location.pathname);message('manageStatus','Google連携に失敗しました。接続するアカウント・チャンネルと設定を確認してください。',true);alert('Google連携に失敗しました。接続するアカウント・チャンネルと設定を確認してください。');}
     else restoreConnection();
     document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&!busy)restoreConnection();});
     window.addEventListener('pageshow',e=>{if(e.persisted&&!busy)restoreConnection();});
