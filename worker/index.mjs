@@ -48,10 +48,37 @@ async function googleToken(env,params){
   if(!data||typeof data!=='object')throw new TokenTransportError('token_invalid_response');
   return {ok:res.ok,data};
 }
+// Only called with the ID token received directly from the fixed HTTPS Google
+// token endpoint (never a browser-supplied JWT). OIDC Core 3.1.3.7 permits
+// TLS server validation in this direct code exchange in place of signature checking.
+export async function directGoogleIdentity(idToken,clientId,nonce,accessToken){
+  if(typeof idToken!=='string'||idToken.length>16000)throw Error('Missing ID token');
+  const parts=idToken.split('.');
+  if(parts.length!==3||parts.some(p=>!p||!/^[A-Za-z0-9_-]+$/.test(p)))throw Error('Invalid ID token');
+  const header=JSON.parse(dec.decode(unb64(parts[0]))),p=JSON.parse(dec.decode(unb64(parts[1])));
+  if(header.alg!=='RS256'||!['https://accounts.google.com','accounts.google.com'].includes(p.iss)||
+    p.aud!==clientId||(p.azp!==undefined&&p.azp!==clientId)||typeof p.sub!=='string'||!p.sub||
+    !Number.isFinite(p.exp)||p.exp<=epoch()||!Number.isFinite(p.iat)||p.iat>epoch()+60||p.nonce!==nonce)throw Error('Invalid ID token claims');
+  if(p.at_hash!==undefined){
+    const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(accessToken)));
+    if(p.at_hash!==b64(digest.slice(0,16)))throw Error('Access token binding mismatch');
+  }
+  return p;
+}
+class GoogleApiError extends Error{
+  constructor(code){super(code);this.code=code;}
+}
+async function googleFetch(url,init={}){
+  let res;
+  try{res=await fetch(url,{...init,method:init.method||'GET',headers:{Accept:'application/json',...init.headers},redirect:'manual',signal:AbortSignal.timeout(30000)});}
+  catch(e){throw new GoogleApiError(e?.name==='TimeoutError'||e?.name==='AbortError'?'timeout':'network');}
+  if(res.status>=300&&res.status<400)throw new GoogleApiError('redirect');
+  return res;
+}
 async function bearerJson(url,token){
-  const res=await fetch(url,{headers:{Authorization:'Bearer '+token},redirect:'error'});
-  if(!res.ok)throw Error('Google verification failed');
-  return res.json();
+  const res=await googleFetch(url,{headers:{Authorization:'Bearer '+token}});
+  if(!res.ok)throw new GoogleApiError('http_'+res.status);
+  try{return await res.json();}catch{throw new GoogleApiError('non_json');}
 }
 function sameOrigin(req,url){
   return req.headers.get('X-SO-Live')==='1' &&
@@ -70,7 +97,7 @@ async function start(req,env){
     env.DB.prepare('INSERT INTO oauth_flows(id,verifier,expires_at) VALUES(?,?,?)').bind(digest,verifier,epoch()+FLOW_TTL)
   ]);
   const url=new URL('https://accounts.google.com/o/oauth2/v2/auth');
-  url.search=new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,redirect_uri:env.GOOGLE_REDIRECT_URI,response_type:'code',scope:'openid email '+SCOPE,access_type:'offline',prompt:'consent',state,code_challenge:await hash(verifier),code_challenge_method:'S256'}).toString();
+  url.search=new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,redirect_uri:env.GOOGLE_REDIRECT_URI,response_type:'code',scope:'openid email '+SCOPE,access_type:'offline',prompt:'consent',state,nonce:await hash('oidc:'+verifier),code_challenge:await hash(verifier),code_challenge_method:'S256'}).toString();
   return json({url:url.href},200,{'Set-Cookie':cookie(STATE,state,FLOW_TTL)});
 }
 async function callback(req,env,url){
@@ -92,7 +119,7 @@ async function callback(req,env,url){
     if(!data.refresh_token)return fail('refresh_missing');
     if(!String(data.scope||'').split(' ').includes(SCOPE))return fail('scope_missing');
     stage='identity';
-    const user=await bearerJson('https://openidconnect.googleapis.com/v1/userinfo',data.access_token);
+    const user=await directGoogleIdentity(data.id_token,env.GOOGLE_CLIENT_ID.trim(),await hash('oidc:'+flow.verifier),data.access_token);
     if(user.email_verified!==true||typeof user.email!=='string'||user.email.toLowerCase()!==env.OWNER_EMAIL.trim().toLowerCase())return fail('denied');
     stage='youtube';
     const channels=await bearerJson('https://www.googleapis.com/youtube/v3/channels?part=id,snippet&mine=true',data.access_token);
@@ -110,7 +137,7 @@ async function callback(req,env,url){
     const response=redirect('/',true);
     response.headers.append('Set-Cookie',cookie(SESSION,sid,TTL));
     return response;
-  }catch(e){return fail(stage==='token'&&e instanceof TokenTransportError?e.code:stage+'_error');}
+  }catch(e){return fail(stage==='token'&&e instanceof TokenTransportError?e.code:stage==='youtube'&&e instanceof GoogleApiError?'youtube_'+e.code:stage+'_error');}
 }
 async function load(req,env){
   const sid=readCookie(req,SESSION);
@@ -169,7 +196,7 @@ async function proxy(req,env,url,s){
   const token=await access(env,s);
   if(!token)return problem('Googleへの再接続が必要です',401);
   // Restrict the destination; do not allow arbitrary proxy URLs or automatic retries of writes.
-  const response=await fetch(target,{method:req.method,headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':contentType}:{})},body,redirect:'error'});
+  const response=await googleFetch(target,{method:req.method,headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':contentType}:{})},body});
   if(response.status===401){
     // No automatic replay; discard the cached access token only.
     const next={...s.value,accessExpires:0};
@@ -205,7 +232,7 @@ export default {async fetch(req,env){
     if(path.startsWith('/api/reservations/')){
       const token=await access(env,s);
       if(!token)return problem('Googleへの再接続が必要です',401);
-      return await ledger(req,env.DB,s.value.channel.id,(target,init)=>fetch(target,{...init,headers:{...init.headers,Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(30000)}));
+      return await ledger(req,env.DB,s.value.channel.id,(target,init)=>googleFetch(target,{...init,headers:{...init.headers,Authorization:'Bearer '+token}}));
     }
     if(path==='/api/youtube/liveBroadcasts'&&req.method==='POST')return problem('予約作成は共有記録経由で行ってください',403);
     if(path.startsWith('/api/youtube/'))return await proxy(req,env,url,s);
