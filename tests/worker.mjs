@@ -1,0 +1,147 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import worker,{youtubeTarget,directGoogleIdentity} from '../worker/index.mjs';
+const origin='https://example.workers.dev';
+const env={DB:{prepare(){throw Error('DB must not be accessed for rejected requests');}},GOOGLE_CLIENT_ID:'test',GOOGLE_CLIENT_SECRET:'test',OWNER_EMAIL:'owner@example.com',TOKEN_ENCRYPTION_KEY:'test',GOOGLE_REDIRECT_URI:origin+'/auth/callback',ASSETS:{fetch:()=>new Response('asset')}};
+test('static requests do not need auth',async()=>assert.equal(await (await worker.fetch(new Request(origin+'/'),env)).text(),'asset'));
+test('missing server configuration fails closed',async()=>assert.equal((await worker.fetch(new Request(origin+'/auth/session'),{})).status,503));
+test('cross origin writes are blocked',async()=>assert.equal((await worker.fetch(new Request(origin+'/auth/logout',{method:'POST',headers:{Origin:'https://evil.example','X-SO-Live':'1'}}),env)).status,403));
+test('unauthenticated requests do not reach YouTube',async()=>assert.equal((await worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts',{headers:{'X-SO-Live':'1'}}),env)).status,401));
+test('invalid callback state fails without DB access',async()=>assert.equal((await worker.fetch(new Request(origin+'/auth/callback?state=bad&code=bad'),env)).headers.get('Location'),'/?auth=callback_invalid'));
+test('proxy limits URLs and HTTP methods',()=>{
+ assert.equal(youtubeTarget('/api/youtube/liveBroadcasts','POST','?part=snippet,status,contentDetails'),'https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet%2Cstatus%2CcontentDetails');
+ assert.equal(youtubeTarget('/api/youtube/liveBroadcasts','POST','?part=snippet,status,contentDetails&key=abc'),null);
+ assert.equal(youtubeTarget('/api/youtube/videos','DELETE','?id=abcdefghijk'),null);
+ assert.equal(youtubeTarget('/api/youtube/thumbnails','GET','?videoId=abcdefghijk&uploadType=media'),null);
+ assert.equal(youtubeTarget('/api/youtube/liveBroadcasts','GET','?part=id,snippet,status&mine=true&broadcastType=all&maxResults=50'),'https://www.googleapis.com/youtube/v3/liveBroadcasts?part=id%2Csnippet%2Cstatus&mine=true&broadcastType=all&maxResults=50');
+});
+
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import {ledger,markDeleted} from '../worker/reservations.mjs';
+function database(){
+ const db=new DatabaseSync(':memory:');
+ db.exec(readFileSync(new URL('../worker/schema.sql',import.meta.url),'utf8'));
+ const adapt=(sql,args=[])=>({bind:(...a)=>adapt(sql,a),first:async()=>db.prepare(sql).get(...args)||null,all:async()=>({results:db.prepare(sql).all(...args)}),run:async()=>({meta:{changes:Number(db.prepare(sql).run(...args).changes)}})});
+ return {raw:db,prepare:adapt,batch:async stmts=>{for(const s of stmts)await s.run();}};
+}
+const makeBody=(title='Match')=>({snippet:{title,description:'',scheduledStartTime:new Date(Date.now()+3600000).toISOString()},status:{privacyStatus:'private',selfDeclaredMadeForKids:false},contentDetails:{enableAutoStart:false,enableAutoStop:false,enableDvr:true}});
+const req=(path,body)=>new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+test('shared create guard blocks another device and does not replay same ID',async()=>{
+ const db=database(), body=makeBody(), id='request00000001';let calls=0, release;
+ const upstream=async()=>{calls++;await new Promise(r=>{release=r;});return Response.json({id:'abcdefghijk',snippet:{title:'Match'}});};
+ const first=ledger(req('/api/reservations/create',{requestId:id,body}),db,'channel',upstream);
+ while(!release)await new Promise(r=>setTimeout(r,1));
+ const second=await ledger(req('/api/reservations/create',{requestId:'request00000002',body}),db,'channel',upstream);
+ assert.equal(second.status,409);release();assert.equal((await first).status,200);
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:id,body}),db,'channel',upstream)).status,200);
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:'request00000003',body}),db,'channel',upstream)).status,409);
+ assert.equal(calls,1);
+ await markDeleted(db,'channel','abcdefghijk');
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:id,body}),db,'channel',upstream)).status,409);
+ db.raw.close();
+});
+test('uncertain write is shared and cannot be cleared while in flight',async()=>{
+ const db=database(),body=makeBody(),id='request00000001';
+ await assert.rejects(ledger(req('/api/reservations/create',{requestId:id,body}),db,'channel',async()=>{throw Error('network');}));
+ const list=await (await ledger(req('/api/reservations/pending'),db,'channel',()=>{throw Error('unexpected');})).json();
+ assert.equal(list[0].requestId,id);
+ assert.equal((await ledger(req('/api/reservations/clear',{requestId:id,confirmedAbsent:true}),db,'channel',()=>{})).status,409);
+ db.raw.prepare('UPDATE reservation_requests SET saved_at=0').run();
+ const wrong=await ledger(req('/api/reservations/resolve',{requestId:id,id:'abcdefghijk'}),db,'channel',async()=>Response.json({items:[{id:'abcdefghijk',snippet:{channelId:'other',title:body.snippet.title,scheduledStartTime:body.snippet.scheduledStartTime}}]}));
+ assert.equal(wrong.status,409);
+ const good=await ledger(req('/api/reservations/resolve',{requestId:id,id:'abcdefghijk'}),db,'channel',async()=>Response.json({items:[{id:'abcdefghijk',snippet:{channelId:'channel',title:body.snippet.title,scheduledStartTime:body.snippet.scheduledStartTime}}]}));
+ assert.equal(good.status,200);
+ assert.deepEqual(await (await ledger(req('/api/reservations/pending'),db,'channel',()=>{})).json(),[]);
+ db.raw.close();
+});
+test('OAuth callback, encrypted storage, automatic token refresh and logout',async()=>{
+ const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0, targetChannel='channel', targetStatus='ready', deletes=0;
+ const cfg={...env,DB:db,TOKEN_ENCRYPTION_KEY:Buffer.alloc(32,1).toString('base64url')};
+ globalThis.fetch=async(url,init)=>{
+  const u=String(url);
+  if(u==='https://oauth2.googleapis.com/token'){
+   if(new URLSearchParams(init.body).get('grant_type')==='authorization_code'){exchanges++;const verifier=new URLSearchParams(init.body).get('code_verifier');assert.ok(verifier);const nonce=Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('oidc:'+verifier))).toString('base64url');const now=Math.floor(Date.now()/1000);const id_token=mockId({iss:'https://accounts.google.com',aud:cfg.GOOGLE_CLIENT_ID,sub:'test-sub',iat:now,exp:now+3600,nonce,email:'owner@example.com',email_verified:true});return Response.json({access_token:'test-access',refresh_token:'test-refresh',expires_in:0,id_token,scope:'https://www.googleapis.com/auth/youtube.force-ssl'});}
+   refreshes++;assert.equal(new URLSearchParams(init.body).get('refresh_token'),'test-refresh');return Response.json({access_token:'refreshed',expires_in:3600});
+  }
+  if(u.includes('/channels?'))return Response.json({items:[{id:'channel',snippet:{title:'Test channel'}}]});
+  if(u.includes('/liveBroadcasts?')&&init.method==='GET')return Response.json({items:[{id:'abcdefghijk',snippet:{channelId:targetChannel,title:'Existing broadcast'},status:{privacyStatus:'public',lifeCycleStatus:targetStatus}}]});
+  if(u.includes('/liveBroadcasts?')&&init.method==='DELETE'){deletes++;return new Response(null,{status:204});}
+  throw Error('Unexpected external request');
+ };
+ try{
+  const headers={'X-SO-Live':'1',Origin:origin};
+  const start=await worker.fetch(new Request(origin+'/auth/start',{method:'POST',headers}),cfg);
+  assert.equal(start.status,200);
+  const stateCookie=start.headers.get('Set-Cookie').split(';')[0], auth=new URL((await start.json()).url);
+  assert.equal(auth.searchParams.get('access_type'),'offline');assert.equal(auth.searchParams.get('code_challenge_method'),'S256');
+  const callback=()=>new Request(origin+'/auth/callback?code=test&state='+auth.searchParams.get('state'),{headers:{Cookie:stateCookie}});
+  const cb=await worker.fetch(callback(),cfg);
+  assert.equal(cb.headers.get('Location'),'/');
+  const set=cb.headers.getSetCookie().find(s=>s.startsWith('__Host-so_live_session='));
+  assert.ok(set.includes('HttpOnly')&&set.includes('Secure')&&set.includes('SameSite=Lax'));
+  const sessionCookie=set.split(';')[0];
+  const stored=db.raw.prepare('SELECT * FROM sessions').get();
+  assert.ok(stored.encrypted&&!stored.encrypted.includes('test-refresh')&&!stored.encrypted.includes('test-access'));
+  assert.notEqual(stored.id,sessionCookie.split('=')[1]);
+  assert.equal((await worker.fetch(callback(),cfg)).headers.get('Location'),'/?auth=flow_expired');assert.equal(exchanges,1);
+  const session=()=>worker.fetch(new Request(origin+'/auth/session',{headers:{'X-SO-Live':'1',Cookie:sessionCookie}}),cfg);
+  assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
+  assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
+  const testEnv={...cfg,TEST_ONLY:'1'};
+  const rejectExisting=await worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts?id=abcdefghijk',{method:'DELETE',headers:{...headers,Cookie:sessionCookie}}),testEnv);
+  assert.equal(rejectExisting.status,403);
+  const deniedBody=makeBody('Existing production title');
+  const rejectCreate=await worker.fetch(new Request(origin+'/api/reservations/create',{method:'POST',headers:{...headers,Cookie:sessionCookie,'Content-Type':'application/json'},body:JSON.stringify({requestId:'request00000002',body:deniedBody})}),testEnv);
+  assert.equal(rejectCreate.status,403);
+  const remove=()=>worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts?id=abcdefghijk',{method:'DELETE',headers:{...headers,Cookie:sessionCookie}}),cfg);
+  targetChannel='other';assert.equal((await remove()).status,403);
+  targetChannel='channel';targetStatus='live';assert.equal((await remove()).status,403);
+  assert.equal(deletes,0);targetStatus='ready';assert.equal((await remove()).status,204);assert.equal(deletes,1);
+  const logout=await worker.fetch(new Request(origin+'/auth/logout',{method:'POST',headers:{...headers,Cookie:sessionCookie}}),cfg);
+  assert.equal(logout.status,200);assert.equal((await (await session()).json()).connected,false);
+ }finally{globalThis.fetch=realFetch;db.raw.close();}
+});
+
+import validation from '../worker/validation.mjs';
+test('validation deployment refuses every YouTube mutation before authentication',async()=>{
+ for(const [method,path] of [['POST','/api/reservations/create'],['POST','/api/reservations/clear'],['POST','/api/reservations/resolve'],['POST','/api/youtube/liveBroadcasts'],['PUT','/api/youtube/liveBroadcasts'],['DELETE','/api/youtube/liveBroadcasts'],['POST','/api/youtube/thumbnails']]){
+  const response=await validation.fetch(new Request(origin+path,{method}),{});
+  assert.equal(response.status,403);
+ }
+ assert.equal((await validation.fetch(new Request(origin+'/'),{})).status,200);
+ assert.equal((await validation.fetch(new Request(origin+'/auth/session',{headers:{'X-SO-Live':'1'}}),env)).status,200);
+});
+
+// Mock a response from the fixed HTTPS token endpoint; this helper is not exposed to clients.
+function mockId(claims,alg='RS256'){return [Buffer.from(JSON.stringify({alg})).toString('base64url'),Buffer.from(JSON.stringify(claims)).toString('base64url'),'mockSignature'].join('.');}
+test('direct identity checks audience, issuer, nonce, expiration and token binding',async()=>{
+ const now=Math.floor(Date.now()/1000),base={iss:'https://accounts.google.com',aud:'client',sub:'subject',iat:now,exp:now+3600,nonce:'nonce',email:'owner@example.com',email_verified:true};
+ assert.equal((await directGoogleIdentity(mockId(base),'client','nonce','access')).sub,'subject');
+ for(const changes of [{aud:'wrong'},{iss:'https://wrong.example'},{nonce:'wrong'},{exp:now-1},{azp:'wrong'},{at_hash:'wrong'}])await assert.rejects(directGoogleIdentity(mockId({...base,...changes}),'client','nonce','access'));
+ await assert.rejects(directGoogleIdentity(mockId(base,'none'),'client','nonce','access'));
+});
+
+import {testApp,bundledApp} from '../worker/test-app.mjs';
+test('test application serves same-origin assets and gates private creates',async()=>{
+ const app=testApp({'/index.html':{type:'text/html',content:'test'},'/app.css':{type:'text/css',content:'body{}'}});
+ assert.equal(await (await app.fetch(new Request(origin+'/'),{})).text(),'test');
+ assert.equal((await app.fetch(new Request(origin+'/missing'),{})).status,404);
+ const db=database(), body=makeBody('【SÖ Liveテスト】Mock');
+ body.status.privacyStatus='public';
+ const call=async()=>{throw Error('Unexpected API call');};
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:'request00000001',body}),db,'channel',call,true)).status,403);
+ body.status.privacyStatus='private';
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:'request00000001',body}),db,'channel',async()=>Response.json({id:'abcdefghijk'}),true)).status,200);
+ db.raw.close();
+});
+
+test('production bundle permits normal public create through ledger, not direct YouTube POST',async()=>{
+ const db=database(),body=makeBody('Normal tournament');
+ body.status.privacyStatus='public';
+ const result=await ledger(req('/api/reservations/create',{requestId:'request00000003',body}),db,'channel',async()=>Response.json({id:'abcdefghijk'}),false);
+ assert.equal(result.status,200);db.raw.close();
+ const app=bundledApp({'/index.html':{type:'text/html',content:'release'}},{testOnly:false});
+ assert.equal(await (await app.fetch(new Request(origin+'/'),{})).text(),'release');
+ assert.equal((await app.fetch(new Request(origin+'/constructor'),{})).status,404);
+});

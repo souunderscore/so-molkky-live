@@ -8,6 +8,7 @@
   const DRAFT_KEY = 'live_scheduler_v06_draft';
 
   function createClient(options = {}) {
+    const server = options.server === true;
     const storage = options.storage || root.localStorage;
     const fetcher = options.fetch || root.fetch.bind(root);
     const locks = options.locks || root.navigator.locks;
@@ -44,13 +45,14 @@
       assertSession(ctx);
       const controller = new root.AbortController();
       const timer = root.setTimeout(() => controller.abort(), 30000);
-      const headers = { Authorization: 'Bearer ' + ctx.token };
+      const headers = server ? { 'X-SO-Live': '1' } : { Authorization: 'Bearer ' + ctx.token };
       if (body !== undefined) headers['Content-Type'] = media || 'application/json';
       let response;
       try {
-        response = await fetcher(path.startsWith('https://www.googleapis.com/upload/') ? path : API + path, {
+        const target = server ? '/api/youtube/' + (path.startsWith('https://www.googleapis.com/upload/') ? 'thumbnails?' + path.split('?')[1] : path) : path.startsWith('https://www.googleapis.com/upload/') ? path : API + path;
+        response = await fetcher(target, {
           method, headers, body: body === undefined ? undefined : media ? body : JSON.stringify(body),
-          signal: controller.signal, credentials: 'omit', redirect: 'error'
+          signal: controller.signal, credentials: server ? 'same-origin' : 'omit', redirect: 'error'
         });
         const raw = await response.text();
         let data;
@@ -74,8 +76,42 @@
         throw e;
       } finally { root.clearTimeout(timer); }
     }
-    // Must be invoked directly from a click, before any await, for iPhone popups.
+    async function ledgerRequest(ctx,path,body){
+      assertSession(ctx);
+      const response=await fetcher('/api/reservations/'+path,{method:body===undefined?'GET':'POST',headers:{'X-SO-Live':'1',...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(40000)});
+      const data=await response.json();
+      if(!response.ok){if(response.status===401&&session===ctx){session=null;changed();}throw Error(data.error?.message||'予約処理に失敗しました。登録結果を確認してください');}
+      return data;
+    }
+    async function serverRequest(path, method = 'GET') {
+      const response = await fetcher(path, {method, headers:{'X-SO-Live':'1'}, credentials:'same-origin', cache:'no-store', redirect:'error'});
+      if (!response.ok) throw Error('Google連携を確認できませんでした。通信や設定を確認してください');
+      return response.json();
+    }
+    async function restore() {
+      if (!server || active || authorizing) return state();
+      authorizing=true; changed();
+      try {
+        const data=await serverRequest('/auth/session');
+        if(!data.connected) session=null;
+        else if(!data.channel?.id || !Number.isFinite(data.expiresAt)) throw Error('接続情報が不正です');
+        else session={channel:data.channel,expiresAt:data.expiresAt};
+        return state();
+      } finally { authorizing=false; changed(); }
+    }
+    async function serverConnect() {
+      if(active || authorizing) throw Error('処理が終わってから接続してください');
+      authorizing=true; changed();
+      try {
+        const data=await serverRequest('/auth/start','POST');
+        const target=new URL(data.url);
+        if(target.origin!=='https://accounts.google.com' || target.pathname!=='/o/oauth2/v2/auth') throw Error('認証先が不正です');
+        root.location.assign(target.href);
+      } catch(e){authorizing=false;changed();throw e;}
+    }
+    // Legacy Pages: must be invoked directly from a click, before any await, for iPhone popups.
     function connect(clientId) {
+      if (server) return serverConnect();
       if (active || authorizing) throw Error('処理が終わってから接続してください');
       if (!/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(clientId || '')) throw Error('Google連携設定に有効なクライアントIDを入力してください');
       if (!root.google?.accounts?.oauth2) throw Error('Google認証を読み込めていません。通信を確認してページを再読み込みしてください');
@@ -107,6 +143,7 @@
     }
     function disconnect() {
       if (active || authorizing) throw Error('処理が終わってから接続を解除してください');
+      if (server) return serverRequest('/auth/logout','POST').then(() => { session = null; changed(); });
       session = null; changed();
     }
     function validate(input) {
@@ -183,6 +220,14 @@
     async function create(ctx, input) {
       const body = validate(input), fingerprint = JSON.stringify(body), k = key(ctx, input.requestId);
       if (input.thumbnail) thumbnailBytes(input.thumbnail);
+      if(server){
+        const result=await ledgerRequest(ctx,'create',{requestId:requestId(input.requestId),body});
+        if(input.thumbnail){
+          try{await thumbnail(ctx,result.id,input.thumbnail);result.thumbnailState='ok';}
+          catch(e){result.thumbnailState='error';result.thumbnailError=e.message;}
+        }
+        return result;
+      }
       return locked(ctx, async () => {
         let record = read(k, null);
         if (record?.state === 'pending') throw Error('前回の登録結果が不明です。画面上部の「登録結果の確認」で確認してください');
@@ -271,8 +316,9 @@
         return { deleted: true, id };
       },
       async replaceBroadcastThumbnail(ctx, input) { const b = await get(ctx, input.id); waiting(b); await thumbnail(ctx, b.id, input.thumbnail); return { ok: true }; },
-      getUncertainRecords: ctx => uncertainRecords(ctx),
+      getUncertainRecords: ctx => server?ledgerRequest(ctx,'pending'):uncertainRecords(ctx),
       async resolveUncertain(ctx, input) {
+        if(server)return ledgerRequest(ctx,'resolve',input);
         return locked(ctx, async () => {
           const k = key(ctx, input.requestId), r = read(k, null);
           if (r?.state !== 'pending') throw Error('確認待ちの記録がありません');
@@ -282,6 +328,7 @@
         });
       },
       async clearUncertain(ctx, input) {
+        if(server)return ledgerRequest(ctx,'clear',input);
         if (input.confirmedAbsent !== true) throw Error('YouTube Studioで未登録を確認してください');
         return locked(ctx, async () => { const k = key(ctx, input.requestId); if (read(k, null)?.state !== 'pending') throw Error('確認待ちの記録がありません'); storage.removeItem(k); return { cleared: true }; });
       }
@@ -354,7 +401,7 @@
         if (pendingIds.has(r?.requestId)) throw Error('未登録扱いの試合に作成記録があります。登録結果を確認し、試合一覧の再試行で状態を取り込んでから書き出してください');
       }
     }
-    return { connect, disconnect, state, call, importBackup, assertExportable };
+    return { connect, disconnect, restore, state, call, importBackup, assertExportable };
   }
   root.LiveSchedulerPages = { createClient };
 })(globalThis);

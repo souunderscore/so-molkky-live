@@ -6,3 +6,8 @@ npm-debug.log*
 .clasp.json
 
 dist/
+
+worker-dist/
+test-worker-dist/
+
+release-worker-dist/
