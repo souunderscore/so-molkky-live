@@ -91,3 +91,13 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   assert.equal(logout.status,200);assert.equal((await (await session()).json()).connected,false);
  }finally{globalThis.fetch=realFetch;db.raw.close();}
 });
+
+import validation from '../worker/validation.mjs';
+test('validation deployment refuses every YouTube mutation before authentication',async()=>{
+ for(const [method,path] of [['POST','/api/reservations/create'],['POST','/api/reservations/clear'],['POST','/api/reservations/resolve'],['POST','/api/youtube/liveBroadcasts'],['PUT','/api/youtube/liveBroadcasts'],['DELETE','/api/youtube/liveBroadcasts'],['POST','/api/youtube/thumbnails']]){
+  const response=await validation.fetch(new Request(origin+path,{method}),{});
+  assert.equal(response.status,403);
+ }
+ assert.equal((await validation.fetch(new Request(origin+'/'),{})).status,200);
+ assert.equal((await validation.fetch(new Request(origin+'/auth/session',{headers:{'X-SO-Live':'1'}}),env)).status,200);
+});
