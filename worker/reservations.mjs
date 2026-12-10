@@ -21,9 +21,10 @@ async function readSmall(req){
 }
 const fingerprint=async body=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(body))))).map(n=>n.toString(16).padStart(2,'0')).join('');
 function result(b,title){return {id:b.id,title:b.snippet?.title||title,url:'https://www.youtube.com/watch?v='+b.id,thumbnailState:'none'};}
-async function create(req,db,ch,call){
+async function create(req,db,ch,call,testOnly=false){
  const input=await readSmall(req),id=input?.requestId,body=canonical(input?.body);
  if(!validId(id)||!body)return fail('予約内容が不正です');
+ if(testOnly&&(body.status.privacyStatus!=='private'||!body.snippet.title.startsWith('【SÖ Liveテスト】')))return fail('検証版では【SÖ Liveテスト】で始まる非公開予約のみ作成できます',403);
  const fp=await fingerprint(body),{title,scheduledStartTime}=body.snippet;
  let row=await get(db,ch,id);
  if(row){
@@ -48,16 +49,17 @@ async function create(req,db,ch,call){
  if(!updated.meta.changes)return fail('登録結果を保存できませんでした。YouTube Studioで確認してください',503);
  return reply(r);
 }
-export async function ledger(req,db,ch,call){
+export async function ledger(req,db,ch,call,testOnly=false){
  const p=new URL(req.url).pathname;
  if(p==='/api/reservations/pending'&&req.method==='GET')return reply((await pending(db,ch)).results||[]);
  if(req.method!=='POST')return fail('未対応の操作',404);
- if(p==='/api/reservations/create')return create(req,db,ch,call);
+ if(p==='/api/reservations/create')return create(req,db,ch,call,testOnly);
  if(!['/api/reservations/resolve','/api/reservations/clear'].includes(p))return fail('未対応の操作',404);
  const input=await readSmall(req),id=input?.requestId;
  if(!validId(id))return fail('試合IDが不正です');
  const row=await get(db,ch,id);
  if(row?.state!=='pending')return fail('確認待ちの記録がありません',409);
+ if(testOnly&&!row.title.startsWith('【SÖ Liveテスト】'))return fail('テスト予約のみ確認できます',403);
  // A recovery operation must not race a still-in-flight create.
  if(row.saved_at>now()-180)return fail('他端末で登録処理中の可能性があります。登録開始から3分後に確認してください',409);
  if(p.endsWith('/clear')){
@@ -69,6 +71,7 @@ export async function ledger(req,db,ch,call){
  const res=await call('https://www.googleapis.com/youtube/v3/liveBroadcasts?part=id,snippet,status&id='+input.id,{method:'GET'});
  if(!res.ok)return fail('予約を確認できません',502);
  const b=(await res.json()).items?.[0];
+ if(testOnly&&b?.status?.privacyStatus!=='private')return fail('非公開のテスト予約のみ確認できます',403);
  if(b?.id!==input.id||b.snippet?.channelId!==ch||b.snippet?.title!==row.title||Date.parse(b.snippet?.scheduledStartTime)!==Date.parse(row.start_at))return fail('チャンネル・タイトル・開始時刻が一致しません',409);
  const r=result(b,row.title);
  const updated=await db.prepare("UPDATE reservation_requests SET state='created',video_id=?,result_json=? WHERE channel_id=? AND request_id=? AND state='pending' AND saved_at=?").bind(b.id,JSON.stringify(r),ch,id,row.saved_at).run();
