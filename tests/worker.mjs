@@ -15,3 +15,79 @@ test('proxy limits URLs and HTTP methods',()=>{
  assert.equal(youtubeTarget('/api/youtube/thumbnails','GET','?videoId=abcdefghijk&uploadType=media'),null);
  assert.equal(youtubeTarget('/api/youtube/liveBroadcasts','GET','?part=id,snippet,status&mine=true&broadcastType=all&maxResults=50'),'https://www.googleapis.com/youtube/v3/liveBroadcasts?part=id%2Csnippet%2Cstatus&mine=true&broadcastType=all&maxResults=50');
 });
+
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import {ledger,markDeleted} from '../worker/reservations.mjs';
+function database(){
+ const db=new DatabaseSync(':memory:');
+ db.exec(readFileSync(new URL('../worker/schema.sql',import.meta.url),'utf8'));
+ const adapt=(sql,args=[])=>({bind:(...a)=>adapt(sql,a),first:async()=>db.prepare(sql).get(...args)||null,all:async()=>({results:db.prepare(sql).all(...args)}),run:async()=>({meta:{changes:Number(db.prepare(sql).run(...args).changes)}})});
+ return {raw:db,prepare:adapt,batch:async stmts=>{for(const s of stmts)await s.run();}};
+}
+const makeBody=(title='Match')=>({snippet:{title,description:'',scheduledStartTime:new Date(Date.now()+3600000).toISOString()},status:{privacyStatus:'private',selfDeclaredMadeForKids:false},contentDetails:{enableAutoStart:false,enableAutoStop:false,enableDvr:true}});
+const req=(path,body)=>new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+test('shared create guard blocks another device and does not replay same ID',async()=>{
+ const db=database(), body=makeBody(), id='request00000001';let calls=0, release;
+ const upstream=async()=>{calls++;await new Promise(r=>{release=r;});return Response.json({id:'abcdefghijk',snippet:{title:'Match'}});};
+ const first=ledger(req('/api/reservations/create',{requestId:id,body}),db,'channel',upstream);
+ while(!release)await new Promise(r=>setTimeout(r,1));
+ const second=await ledger(req('/api/reservations/create',{requestId:'request00000002',body}),db,'channel',upstream);
+ assert.equal(second.status,409);release();assert.equal((await first).status,200);
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:id,body}),db,'channel',upstream)).status,200);
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:'request00000003',body}),db,'channel',upstream)).status,409);
+ assert.equal(calls,1);
+ await markDeleted(db,'channel','abcdefghijk');
+ assert.equal((await ledger(req('/api/reservations/create',{requestId:id,body}),db,'channel',upstream)).status,409);
+ db.raw.close();
+});
+test('uncertain write is shared and cannot be cleared while in flight',async()=>{
+ const db=database(),body=makeBody(),id='request00000001';
+ await assert.rejects(ledger(req('/api/reservations/create',{requestId:id,body}),db,'channel',async()=>{throw Error('network');}));
+ const list=await (await ledger(req('/api/reservations/pending'),db,'channel',()=>{throw Error('unexpected');})).json();
+ assert.equal(list[0].requestId,id);
+ assert.equal((await ledger(req('/api/reservations/clear',{requestId:id,confirmedAbsent:true}),db,'channel',()=>{})).status,409);
+ db.raw.prepare('UPDATE reservation_requests SET saved_at=0').run();
+ const wrong=await ledger(req('/api/reservations/resolve',{requestId:id,id:'abcdefghijk'}),db,'channel',async()=>Response.json({items:[{id:'abcdefghijk',snippet:{channelId:'other',title:body.snippet.title,scheduledStartTime:body.snippet.scheduledStartTime}}]}));
+ assert.equal(wrong.status,409);
+ const good=await ledger(req('/api/reservations/resolve',{requestId:id,id:'abcdefghijk'}),db,'channel',async()=>Response.json({items:[{id:'abcdefghijk',snippet:{channelId:'channel',title:body.snippet.title,scheduledStartTime:body.snippet.scheduledStartTime}}]}));
+ assert.equal(good.status,200);
+ assert.deepEqual(await (await ledger(req('/api/reservations/pending'),db,'channel',()=>{})).json(),[]);
+ db.raw.close();
+});
+test('OAuth callback, encrypted storage, automatic token refresh and logout',async()=>{
+ const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0;
+ const cfg={...env,DB:db,TOKEN_ENCRYPTION_KEY:Buffer.alloc(32,1).toString('base64url')};
+ globalThis.fetch=async(url,init)=>{
+  const u=String(url);
+  if(u==='https://oauth2.googleapis.com/token'){
+   if(init.body.get('grant_type')==='authorization_code'){exchanges++;assert.ok(init.body.get('code_verifier'));return Response.json({access_token:'test-access',refresh_token:'test-refresh',expires_in:0,scope:'https://www.googleapis.com/auth/youtube.force-ssl'});}
+   refreshes++;assert.equal(init.body.get('refresh_token'),'test-refresh');return Response.json({access_token:'refreshed',expires_in:3600});
+  }
+  if(u.includes('/userinfo'))return Response.json({email:'owner@example.com',email_verified:true});
+  if(u.includes('/channels?'))return Response.json({items:[{id:'channel',snippet:{title:'Test channel'}}]});
+  throw Error('Unexpected external request');
+ };
+ try{
+  const headers={'X-SO-Live':'1',Origin:origin};
+  const start=await worker.fetch(new Request(origin+'/auth/start',{method:'POST',headers}),cfg);
+  assert.equal(start.status,200);
+  const stateCookie=start.headers.get('Set-Cookie').split(';')[0], auth=new URL((await start.json()).url);
+  assert.equal(auth.searchParams.get('access_type'),'offline');assert.equal(auth.searchParams.get('code_challenge_method'),'S256');
+  const callback=()=>new Request(origin+'/auth/callback?code=test&state='+auth.searchParams.get('state'),{headers:{Cookie:stateCookie}});
+  const cb=await worker.fetch(callback(),cfg);
+  assert.equal(cb.headers.get('Location'),'/');
+  const set=cb.headers.getSetCookie().find(s=>s.startsWith('__Host-so_live_session='));
+  assert.ok(set.includes('HttpOnly')&&set.includes('Secure')&&set.includes('SameSite=Lax'));
+  const sessionCookie=set.split(';')[0];
+  const stored=db.raw.prepare('SELECT * FROM sessions').get();
+  assert.ok(stored.encrypted&&!stored.encrypted.includes('test-refresh')&&!stored.encrypted.includes('test-access'));
+  assert.notEqual(stored.id,sessionCookie.split('=')[1]);
+  assert.equal((await worker.fetch(callback(),cfg)).headers.get('Location'),'/?auth=failed');assert.equal(exchanges,1);
+  const session=()=>worker.fetch(new Request(origin+'/auth/session',{headers:{'X-SO-Live':'1',Cookie:sessionCookie}}),cfg);
+  assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
+  assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
+  const logout=await worker.fetch(new Request(origin+'/auth/logout',{method:'POST',headers:{...headers,Cookie:sessionCookie}}),cfg);
+  assert.equal(logout.status,200);assert.equal((await (await session()).json()).connected,false);
+ }finally{globalThis.fetch=realFetch;db.raw.close();}
+});
