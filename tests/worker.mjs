@@ -56,7 +56,7 @@ test('uncertain write is shared and cannot be cleared while in flight',async()=>
  db.raw.close();
 });
 test('OAuth callback, encrypted storage, automatic token refresh and logout',async()=>{
- const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0;
+ const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0, targetChannel='channel', targetStatus='ready', deletes=0;
  const cfg={...env,DB:db,TOKEN_ENCRYPTION_KEY:Buffer.alloc(32,1).toString('base64url')};
  globalThis.fetch=async(url,init)=>{
   const u=String(url);
@@ -65,6 +65,8 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
    refreshes++;assert.equal(new URLSearchParams(init.body).get('refresh_token'),'test-refresh');return Response.json({access_token:'refreshed',expires_in:3600});
   }
   if(u.includes('/channels?'))return Response.json({items:[{id:'channel',snippet:{title:'Test channel'}}]});
+  if(u.includes('/liveBroadcasts?')&&init.method==='GET')return Response.json({items:[{id:'abcdefghijk',snippet:{channelId:targetChannel,title:'Existing broadcast'},status:{privacyStatus:'public',lifeCycleStatus:targetStatus}}]});
+  if(u.includes('/liveBroadcasts?')&&init.method==='DELETE'){deletes++;return new Response(null,{status:204});}
   throw Error('Unexpected external request');
  };
  try{
@@ -92,6 +94,10 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   const deniedBody=makeBody('Existing production title');
   const rejectCreate=await worker.fetch(new Request(origin+'/api/reservations/create',{method:'POST',headers:{...headers,Cookie:sessionCookie,'Content-Type':'application/json'},body:JSON.stringify({requestId:'request00000002',body:deniedBody})}),testEnv);
   assert.equal(rejectCreate.status,403);
+  const remove=()=>worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts?id=abcdefghijk',{method:'DELETE',headers:{...headers,Cookie:sessionCookie}}),cfg);
+  targetChannel='other';assert.equal((await remove()).status,403);
+  targetChannel='channel';targetStatus='live';assert.equal((await remove()).status,403);
+  assert.equal(deletes,0);targetStatus='ready';assert.equal((await remove()).status,204);assert.equal(deletes,1);
   const logout=await worker.fetch(new Request(origin+'/auth/logout',{method:'POST',headers:{...headers,Cookie:sessionCookie}}),cfg);
   assert.equal(logout.status,200);assert.equal((await (await session()).json()).connected,false);
  }finally{globalThis.fetch=realFetch;db.raw.close();}
@@ -116,7 +122,7 @@ test('direct identity checks audience, issuer, nonce, expiration and token bindi
  await assert.rejects(directGoogleIdentity(mockId(base,'none'),'client','nonce','access'));
 });
 
-import {testApp} from '../worker/test-app.mjs';
+import {testApp,bundledApp} from '../worker/test-app.mjs';
 test('test application serves same-origin assets and gates private creates',async()=>{
  const app=testApp({'/index.html':{type:'text/html',content:'test'},'/app.css':{type:'text/css',content:'body{}'}});
  assert.equal(await (await app.fetch(new Request(origin+'/'),{})).text(),'test');
@@ -128,4 +134,14 @@ test('test application serves same-origin assets and gates private creates',asyn
  body.status.privacyStatus='private';
  assert.equal((await ledger(req('/api/reservations/create',{requestId:'request00000001',body}),db,'channel',async()=>Response.json({id:'abcdefghijk'}),true)).status,200);
  db.raw.close();
+});
+
+test('production bundle permits normal public create through ledger, not direct YouTube POST',async()=>{
+ const db=database(),body=makeBody('Normal tournament');
+ body.status.privacyStatus='public';
+ const result=await ledger(req('/api/reservations/create',{requestId:'request00000003',body}),db,'channel',async()=>Response.json({id:'abcdefghijk'}),false);
+ assert.equal(result.status,200);db.raw.close();
+ const app=bundledApp({'/index.html':{type:'text/html',content:'release'}},{testOnly:false});
+ assert.equal(await (await app.fetch(new Request(origin+'/'),{})).text(),'release');
+ assert.equal((await app.fetch(new Request(origin+'/constructor'),{})).status,404);
 });
