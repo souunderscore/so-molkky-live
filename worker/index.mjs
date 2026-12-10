@@ -179,6 +179,17 @@ export function youtubeTarget(path,method,search){
   if(path==='/api/youtube/thumbnails'&&method==='POST'&&allowed(['uploadType','videoId'])&&p.get('uploadType')==='media'&&video(p.get('videoId')))return 'https://www.googleapis.com/upload/youtube/v3/thumbnails/set?'+p;
   return null;
 }
+// Test deployment can mutate only private reservations created in its own ledger.
+export const TEST_PREFIX='【SÖ Liveテスト】';
+export function privateTestBody(body){return body?.status?.privacyStatus==='private'&&typeof body?.snippet?.title==='string'&&body.snippet.title.startsWith(TEST_PREFIX);}
+async function verifyTestVideo(env,s,token,id){
+  if(!/^[\w-]{11}$/.test(id||''))return false;
+  const row=await env.DB.prepare("SELECT video_id FROM reservation_requests WHERE channel_id=? AND video_id=? AND state='created' AND title LIKE ?").bind(s.value.channel.id,id,TEST_PREFIX+'%').first();
+  if(!row)return false;
+  const data=await bearerJson('https://www.googleapis.com/youtube/v3/liveBroadcasts?part=id,snippet,status&id='+id,token);
+  const b=data.items?.[0];
+  return b?.id===id&&b.snippet?.channelId===s.value.channel.id&&privateTestBody(b)&&['created','ready'].includes(b.status?.lifeCycleStatus);
+}
 async function proxy(req,env,url,s){
   const target=youtubeTarget(url.pathname,req.method,url.search);
   if(!target)return problem('未対応の操作です',404);
@@ -195,6 +206,15 @@ async function proxy(req,env,url,s){
   }
   const token=await access(env,s);
   if(!token)return problem('Googleへの再接続が必要です',401);
+  if(env.TEST_ONLY==='1'&&req.method!=='GET'){
+    let id=url.searchParams.get('id')||url.searchParams.get('videoId');
+    if(req.method==='PUT'){
+      let value;try{value=JSON.parse(dec.decode(body));}catch{return problem('入力形式が不正です');}
+      if(!privateTestBody(value))return problem('検証版では非公開の【SÖ Liveテスト】予約のみ変更できます',403);
+      id=value.id;
+    }
+    if(!await verifyTestVideo(env,s,token,id))return problem('検証版ではこのアプリで作成した非公開テスト予約のみ変更できます',403);
+  }
   // Restrict the destination; do not allow arbitrary proxy URLs or automatic retries of writes.
   const response=await googleFetch(target,{method:req.method,headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':contentType}:{})},body});
   if(response.status===401){
@@ -232,7 +252,7 @@ export default {async fetch(req,env){
     if(path.startsWith('/api/reservations/')){
       const token=await access(env,s);
       if(!token)return problem('Googleへの再接続が必要です',401);
-      return await ledger(req,env.DB,s.value.channel.id,(target,init)=>googleFetch(target,{...init,headers:{...init.headers,Authorization:'Bearer '+token}}));
+      return await ledger(req,env.DB,s.value.channel.id,(target,init)=>googleFetch(target,{...init,headers:{...init.headers,Authorization:'Bearer '+token}}),env.TEST_ONLY==='1');
     }
     if(path==='/api/youtube/liveBroadcasts'&&req.method==='POST')return problem('予約作成は共有記録経由で行ってください',403);
     if(path.startsWith('/api/youtube/'))return await proxy(req,env,url,s);
