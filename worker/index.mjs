@@ -157,7 +157,7 @@ export default {async fetch(req,env){
       try{return await callback(req,env,url);}catch{return redirect('/?auth=failed',true);}
     }
     if(!sameOrigin(req,url))return problem('許可されていないアクセス',403);
-    if(path==='/auth/start'&&req.method==='POST')return start(req,env);
+    if(path==='/auth/start'&&req.method==='POST')return await start(req,env);
     if(path==='/auth/logout'&&req.method==='POST'){
       const sid=readCookie(req,SESSION);if(isKey(sid))await env.DB.prepare('DELETE FROM sessions WHERE id=?').bind(await hash(sid)).run();
       return json({ok:true},200,{'Set-Cookie':cookie(SESSION,'',0)});
@@ -169,7 +169,7 @@ export default {async fetch(req,env){
       return json({connected:true,channel:s.value.channel,expiresAt:s.row.expires_at*1000});
     }
     if(!s)return problem('Googleへの再接続が必要です',401);
-    if(path.startsWith('/api/youtube/'))return proxy(req,env,url,s);
+    if(path.startsWith('/api/youtube/'))return await proxy(req,env,url,s);
     return problem('未対応の操作です',404);
   }catch{return problem('認証または通信処理に失敗しました。時間をおいて再試行してください',503);}
 }};
