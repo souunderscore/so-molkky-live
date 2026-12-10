@@ -182,13 +182,15 @@ export function youtubeTarget(path,method,search){
 // Test deployment can mutate only private reservations created in its own ledger.
 export const TEST_PREFIX='【SÖ Liveテスト】';
 export function privateTestBody(body){return body?.status?.privacyStatus==='private'&&typeof body?.snippet?.title==='string'&&body.snippet.title.startsWith(TEST_PREFIX);}
-async function verifyTestVideo(env,s,token,id){
+async function verifyWaitingVideo(env,s,token,id,testOnly){
   if(!/^[\w-]{11}$/.test(id||''))return false;
-  const row=await env.DB.prepare("SELECT video_id FROM reservation_requests WHERE channel_id=? AND video_id=? AND state='created' AND title LIKE ?").bind(s.value.channel.id,id,TEST_PREFIX+'%').first();
-  if(!row)return false;
+  if(testOnly){
+    const row=await env.DB.prepare("SELECT video_id FROM reservation_requests WHERE channel_id=? AND video_id=? AND state='created' AND title LIKE ?").bind(s.value.channel.id,id,TEST_PREFIX+'%').first();
+    if(!row)return false;
+  }
   const data=await bearerJson('https://www.googleapis.com/youtube/v3/liveBroadcasts?part=id,snippet,status&id='+id,token);
   const b=data.items?.[0];
-  return b?.id===id&&b.snippet?.channelId===s.value.channel.id&&privateTestBody(b)&&['created','ready'].includes(b.status?.lifeCycleStatus);
+  return b?.id===id&&b.snippet?.channelId===s.value.channel.id&&['created','ready'].includes(b.status?.lifeCycleStatus)&&(!testOnly||privateTestBody(b));
 }
 async function proxy(req,env,url,s){
   const target=youtubeTarget(url.pathname,req.method,url.search);
@@ -206,14 +208,15 @@ async function proxy(req,env,url,s){
   }
   const token=await access(env,s);
   if(!token)return problem('Googleへの再接続が必要です',401);
-  if(env.TEST_ONLY==='1'&&req.method!=='GET'){
+  if(req.method!=='GET'){
+    const testOnly=env.TEST_ONLY==='1';
     let id=url.searchParams.get('id')||url.searchParams.get('videoId');
     if(req.method==='PUT'){
       let value;try{value=JSON.parse(dec.decode(body));}catch{return problem('入力形式が不正です');}
-      if(!privateTestBody(value))return problem('検証版では非公開の【SÖ Liveテスト】予約のみ変更できます',403);
+      if(testOnly&&!privateTestBody(value))return problem('検証版では非公開の【SÖ Liveテスト】予約のみ変更できます',403);
       id=value.id;
     }
-    if(!await verifyTestVideo(env,s,token,id))return problem('検証版ではこのアプリで作成した非公開テスト予約のみ変更できます',403);
+    if(!await verifyWaitingVideo(env,s,token,id,testOnly))return problem(testOnly?'検証版ではこのアプリで作成した非公開テスト予約のみ変更できます':'接続先チャンネルの配信待機中の予約のみ変更できます',403);
   }
   // Restrict the destination; do not allow arbitrary proxy URLs or automatic retries of writes.
   const response=await googleFetch(target,{method:req.method,headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':contentType}:{})},body});
