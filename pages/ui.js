@@ -9,7 +9,8 @@
   let busy = false, dirty = false, channel = [], selected = new Set(), expanded = null, editor = null, editInitial = '';
   let lastChannel = null, recoverySignature = '', recoveryLoading = false;
   const uid = () => 'ls' + crypto.randomUUID().replaceAll('-', '');
-  const client = LiveSchedulerPages.createClient({ onState: renderConnection });
+  const server = !!document.querySelector('meta[name="so-live-server"]');
+  const client = LiveSchedulerPages.createClient({ onState: renderConnection, server });
   window.liveSchedulerPages = client;
   const message = (id, text, error = false) => { $(id).textContent = text; $(id).className = error ? 'error' : 'muted'; };
   const auto = t => { t.style.height = 'auto'; t.style.height = Math.max(48, t.scrollHeight + 2) + 'px'; };
@@ -55,16 +56,17 @@
   $('connectGoogle').onclick = () => {
     if (busy) return;
     const id = $('oauthClientId').value.trim();
-    if (!id) { showView('settings'); $('connectionSettings').open = true; $('oauthClientId').focus(); return; }
+    if (!server && !id) { showView('settings'); $('connectionSettings').open = true; $('oauthClientId').focus(); return; }
     if (editChanged()) { message('connectionStatus', '編集中の変更を保存またはキャンセルしてから再接続してください。', true); return; }
     try {
-      localStorage.setItem(CLIENT_ID, id);
+      if (server && dirty) { message('connectionStatus', 'Google連携前に下書きを保存してください。', true); return; }
+      if (!server) localStorage.setItem(CLIENT_ID, id);
       // Synchronous invocation preserves iPhone's popup permission.
       client.connect(id).then(() => { $('connectionSettings').open = false; refreshRecovery(); })
         .catch(e => message('connectionStatus', e.message, true));
     } catch (e) { message('connectionStatus', e.message, true); }
   };
-  $('disconnectGoogle').onclick = async () => { if (busy || !await leaveEditor()) return; try { client.disconnect(); channel = []; selected.clear(); renderManage(); } catch (e) { message('connectionStatus', e.message, true); } };
+  $('disconnectGoogle').onclick = async () => { if (busy || !await leaveEditor()) return; try { await client.disconnect(); channel = []; selected.clear(); renderManage(); } catch (e) { message('connectionStatus', e.message, true); } };
   async function showView(next) {
     if (busy || (next !== view && !await leaveEditor())) return;
     if (next === 'settings') previousView = view === 'settings' ? previousView : view;
@@ -261,6 +263,15 @@
   $('exampleText').textContent='9:30\n予選①(2チーム×表裏) | 相手 vs SASHIMÖ | 第N回 SASHIMÖ杯\n\n10:00\n予選②(2チーム×表裏) | 相手 vs SASHIMÖ | 第N回 SASHIMÖ杯\n\n10:30\n予選③(2チーム×表裏) | 相手 vs SASHIMÖ | 第N回 SASHIMÖ杯\n\n11:05\n決勝T1回戦(2チーム×2先) | 相手 vs SASHIMÖ | 第N回 SASHIMÖ杯\n\n11:45\n決勝T準決勝(2チーム×2先) | 相手 vs SASHIMÖ | 第N回 SASHIMÖ杯\n\n12:45\n決勝T決勝(2チーム×2先) | 相手 vs SASHIMÖ | 第N回 SASHIMÖ杯';
   ['schedule','date','privacy','description'].forEach(id=>$(id).addEventListener('input',markDirty));
   window.addEventListener('beforeunload',e=>{if(dirty||editChanged()||busy){e.preventDefault();e.returnValue=''}});
-  try{$('oauthClientId').value=localStorage.getItem(CLIENT_ID)||''}catch(e){message('connectionStatus','ブラウザの保存設定を確認してください。',true)}
+  if(!server)try{$('oauthClientId').value=localStorage.getItem(CLIENT_ID)||''}catch(e){message('connectionStatus','ブラウザの保存設定を確認してください。',true)}
+  if(server){
+    $('oauthClientId').hidden=true;
+    const restoreConnection=()=>client.restore().then(()=>{if(client.state().connected){refreshRecovery();if(view==='manage'&&!channel.length&&!busy)refreshManage();}}).catch(e=>message('connectionStatus',e.message,true));
+    const authResult=new URL(location.href).searchParams.get('auth');
+    if(authResult){history.replaceState(null,'',location.pathname);message('connectionStatus','Google連携に失敗しました。接続するアカウント・チャンネルと設定を確認してください。',true);}
+    else restoreConnection();
+    document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&!busy)restoreConnection();});
+    window.addEventListener('pageshow',e=>{if(e.persisted&&!busy)restoreConnection();});
+  }
   showStep(1);renderConnection(client.state());setInterval(()=>{renderConnection(client.state());if(!client.state().connected)$('recoveryPanel').hidden=true;else if(!client.state().active)refreshRecovery()},5000);
 })();
