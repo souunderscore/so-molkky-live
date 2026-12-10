@@ -61,8 +61,8 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
  globalThis.fetch=async(url,init)=>{
   const u=String(url);
   if(u==='https://oauth2.googleapis.com/token'){
-   if(init.body.get('grant_type')==='authorization_code'){exchanges++;assert.ok(init.body.get('code_verifier'));return Response.json({access_token:'test-access',refresh_token:'test-refresh',expires_in:0,scope:'https://www.googleapis.com/auth/youtube.force-ssl'});}
-   refreshes++;assert.equal(init.body.get('refresh_token'),'test-refresh');return Response.json({access_token:'refreshed',expires_in:3600});
+   if(new URLSearchParams(init.body).get('grant_type')==='authorization_code'){exchanges++;assert.ok(new URLSearchParams(init.body).get('code_verifier'));return Response.json({access_token:'test-access',refresh_token:'test-refresh',expires_in:0,scope:'https://www.googleapis.com/auth/youtube.force-ssl'});}
+   refreshes++;assert.equal(new URLSearchParams(init.body).get('refresh_token'),'test-refresh');return Response.json({access_token:'refreshed',expires_in:3600});
   }
   if(u.includes('/userinfo'))return Response.json({email:'owner@example.com',email_verified:true});
   if(u.includes('/channels?'))return Response.json({items:[{id:'channel',snippet:{title:'Test channel'}}]});
