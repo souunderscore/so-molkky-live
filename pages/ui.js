@@ -124,6 +124,7 @@
   $('commonThumb').onchange=async()=>{if(busy)return;try{const file=$('commonThumb').files[0];if(!file){commonThumb=null;$('commonPreview').hidden=true;return}setBusy(true);commonThumb=await fileToThumb(file);$('commonPreview').src='data:'+commonThumb.mime+';base64,'+commonThumb.base64;$('commonPreview').hidden=false;markDirty();message('settingsError','')}catch(e){commonThumb=null;$('commonPreview').hidden=true;message('settingsError',e.message,true)}finally{setBusy(false)}};
   function effective(r) { return { requestId:r.id,title:r.title.trim(),time:r.time,date:r.overrides.date??$('date').value,privacy:r.overrides.privacy??$('privacy').value,description:r.overrides.description??$('description').value,thumbnail:r.thumbMode==='none'?null:r.thumbMode==='custom'?r.thumb:commonThumb }; }
   function validInput(p) {
+    if(testOnly&&(p.privacy!=='private'||!p.title.startsWith('【SÖ Liveテスト】')))throw Error('検証版では【SÖ Liveテスト】で始まる非公開予約のみ作成できます');
     if (!p.title || p.title.length>100) throw Error('タイトルは1〜100文字にしてください。');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(p.date)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(p.time)) throw Error('日付・開始時刻を確認してください。');
     const d=new Date(p.date+'T'+p.time+':00+09:00');if(!Number.isFinite(+d)||new Date(+d+9*3600000).toISOString().slice(0,16)!==p.date+'T'+p.time)throw Error('存在しない日時です。');
@@ -140,7 +141,7 @@
       const box=make('div');
       const updateLabel=()=>{summary.textContent=Object.keys(r.overrides).length||r.thumbMode!=='inherit'?'個別設定あり':'個別設定';markDirty()};
       field(box,'予約日（この試合）','date',r.overrides.date??$('date').value,v=>{r.overrides.date=v;updateLabel()});
-      select(box,'公開設定（この試合）',r.overrides.privacy??$('privacy').value,PRIV,v=>{r.overrides.privacy=v;updateLabel()});
+      select(box,'公開設定（この試合）',r.overrides.privacy??$('privacy').value,testOnly?{private:'非公開'}:PRIV,v=>{r.overrides.privacy=v;updateLabel()});
       field(box,'説明文（この試合）','textarea',r.overrides.description??$('description').value,v=>{r.overrides.description=v;updateLabel()});
       const fileWrap=make('div');fileWrap.hidden=r.thumbMode!=='custom';const imageStatus=make('p',r.thumb?'画像を選択済み':'画像を選択してください。',r.thumb?'muted':'error');
       const file=field(fileWrap,'個別サムネイル','file','',()=>{});file.accept='image/*';file.onchange=async()=>{if(!file.files[0])return;setBusy(true);try{r.thumb=await fileToThumb(file.files[0]);imageStatus.textContent='画像を選択済み';imageStatus.className='muted';markDirty()}catch(e){imageStatus.textContent=e.message;imageStatus.className='error'}finally{setBusy(false)}};fileWrap.append(imageStatus);preview(fileWrap,r.thumb,'個別サムネイル');
@@ -188,7 +189,7 @@
   function parts(iso){if(!iso)return{date:'',time:''};const p=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(iso));const o=Object.fromEntries(p.map(x=>[x.type,x.value]));return{date:o.year+'-'+o.month+'-'+o.day,time:o.hour+':'+o.minute}}
   function filtered(){return channel.filter(b=>($('statusFilter').value==='all'||category(b)===$('statusFilter').value)&&b.title.toLocaleLowerCase().includes($('filter').value.toLocaleLowerCase())).sort((a,b)=>String(a.scheduledStartTime).localeCompare(String(b.scheduledStartTime))*($('manageSort').value==='asc'?1:-1))}
   function updateBulk(){ $('bulkCount').textContent=selected.size+'件選択';$('bulkDelete').textContent='選択した'+selected.size+'件を削除';$('bulkDelete').disabled=busy||!selected.size;$('clearSelection').disabled=busy||!selected.size; }
-  async function refreshManage(){if(busy||!await leaveEditor())return;setBusy(true);message('manageStatus','YouTubeから取得中…');try{const res=await client.call('listMyBroadcasts');channel=res.items||[];selected.clear();expanded=null;renderManage();message('manageStatus',channel.length+'件取得'+(res.hasMore?'（上限500件。古い予約が表示されない場合があります）':''))}catch(e){message('manageStatus','取得失敗：'+e.message,true)}finally{setBusy(false)}}
+  async function refreshManage(){if(busy||!await leaveEditor())return;setBusy(true);message('manageStatus','YouTubeから取得中…');try{const res=await client.call('listMyBroadcasts');channel=(res.items||[]).filter(b=>!testOnly||(b.privacy==='private'&&b.title.startsWith('【SÖ Liveテスト】')));selected.clear();expanded=null;renderManage();message('manageStatus',channel.length+'件取得'+(res.hasMore?'（上限500件。古い予約が表示されない場合があります）':''))}catch(e){message('manageStatus','取得失敗：'+e.message,true)}finally{setBusy(false)}}
   $('refresh').onclick=refreshManage;
   const filterState={statusFilter:'scheduled',manageSort:'asc',filter:''};
   for(const id of Object.keys(filterState))$(id).addEventListener(id==='filter'?'input':'change',async()=>{if(busy)return;if(!await leaveEditor()){$(id).value=filterState[id];return}filterState[id]=$(id).value;selected.clear();expanded=null;renderManage()});
@@ -211,7 +212,7 @@
   function buildEditor(box,b){
     const d=parts(b.scheduledStartTime);field(box,'タイトル','textarea',b.title,()=>{},'editTitle').maxLength=100;
     const pair=make('div',undefined,'pair'),a=make('div'),c=make('div');field(a,'予約日','date',d.date,()=>{},'editDate');field(c,'開始時刻','time',d.time,()=>{},'editTime');pair.append(a,c);box.append(pair);
-    select(box,'公開設定',b.privacy,PRIV,()=>{},'editPrivacy');field(box,'説明文','textarea',b.description,()=>{},'editDescription').maxLength=4900;
+    select(box,'公開設定',b.privacy,testOnly?{private:'非公開'}:PRIV,()=>{},'editPrivacy');field(box,'説明文','textarea',b.description,()=>{},'editDescription').maxLength=4900;
     const thumb=field(box,'サムネイル差し替え（任意）','file','',()=>{},'editThumb');thumb.accept='image/*';
     const status=make('p',undefined,'error');status.setAttribute('role','status');box.append(status);
     const actions=make('div',undefined,'actions'),save=make('button','変更を保存','primary'),cancel=make('button','キャンセル'),del=make('button','削除','danger');
@@ -245,7 +246,7 @@
     if(d.rows.some(r=>typeof r.title!=='string'||typeof r.time!=='string'||typeof r.id!=='string'||!['pending','ok','error'].includes(r.state)))throw Error('下書きの試合データが不正です。');
     if(dirty&&!await confirmAction('下書きを読み込みますか？','現在入力中の内容を置き換えます。','読み込む'))return;
     rows=d.rows.map(r=>({...r,overrides:r.overrides||{},thumb:null,thumbMode:['custom','none'].includes(r.thumbMode)?r.thumbMode:'inherit'}));
-    $('date').value=d.date||'';$('privacy').value=d.privacy||'public';$('description').value=d.description||'';commonThumb=null;$('commonThumb').value='';$('commonPreview').hidden=true;
+    $('date').value=d.date||'';$('privacy').value=testOnly?'private':d.privacy||'public';$('description').value=d.description||'';commonThumb=null;$('commonThumb').value='';$('commonPreview').hidden=true;
     syncText();const canonical=parsedText;if(typeof d.inputText==='string'){$('schedule').value=d.inputText;if(rows.some(r=>r.state!=='pending'))parsedText=d.inputText;}
     dirty=false;showStep(rows.length&&($('schedule').value===canonical||rows.some(r=>r.state!=='pending'))?3:1);await showView('create');message('draftStatus','下書きを読み込みました。サムネイル画像は再選択してください。');
   }
