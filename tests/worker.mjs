@@ -7,7 +7,7 @@ test('static requests do not need auth',async()=>assert.equal(await (await worke
 test('missing server configuration fails closed',async()=>assert.equal((await worker.fetch(new Request(origin+'/auth/session'),{})).status,503));
 test('cross origin writes are blocked',async()=>assert.equal((await worker.fetch(new Request(origin+'/auth/logout',{method:'POST',headers:{Origin:'https://evil.example','X-SO-Live':'1'}}),env)).status,403));
 test('unauthenticated requests do not reach YouTube',async()=>assert.equal((await worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts',{headers:{'X-SO-Live':'1'}}),env)).status,401));
-test('invalid callback state fails without DB access',async()=>assert.equal((await worker.fetch(new Request(origin+'/auth/callback?state=bad&code=bad'),env)).headers.get('Location'),'/?auth=failed'));
+test('invalid callback state fails without DB access',async()=>assert.equal((await worker.fetch(new Request(origin+'/auth/callback?state=bad&code=bad'),env)).headers.get('Location'),'/?auth=callback_invalid'));
 test('proxy limits URLs and HTTP methods',()=>{
  assert.equal(youtubeTarget('/api/youtube/liveBroadcasts','POST','?part=snippet,status,contentDetails'),'https://www.googleapis.com/youtube/v3/liveBroadcasts?part=snippet%2Cstatus%2CcontentDetails');
  assert.equal(youtubeTarget('/api/youtube/liveBroadcasts','POST','?part=snippet,status,contentDetails&key=abc'),null);
@@ -83,7 +83,7 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   const stored=db.raw.prepare('SELECT * FROM sessions').get();
   assert.ok(stored.encrypted&&!stored.encrypted.includes('test-refresh')&&!stored.encrypted.includes('test-access'));
   assert.notEqual(stored.id,sessionCookie.split('=')[1]);
-  assert.equal((await worker.fetch(callback(),cfg)).headers.get('Location'),'/?auth=failed');assert.equal(exchanges,1);
+  assert.equal((await worker.fetch(callback(),cfg)).headers.get('Location'),'/?auth=flow_expired');assert.equal(exchanges,1);
   const session=()=>worker.fetch(new Request(origin+'/auth/session',{headers:{'X-SO-Live':'1',Cookie:sessionCookie}}),cfg);
   assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
   assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
