@@ -1,8 +1,11 @@
 # so-molkky-live
 
-iPhoneのブラウザからYouTubeライブの予約をまとめて作成・管理するアプリです。
+iPhone・AndroidのブラウザからYouTubeライブの予約をまとめて作成・管理する個人用アプリ SÖ Live です。
 
-https://souunderscore.github.io/so-molkky-live/
+**正式版：** https://so-molkky-live-api.sou-underscore.workers.dev/
+
+旧版（切り戻し用）：https://souunderscore.github.io/so-molkky-live/
+旧版と同じ予約を並行して作成しないでください。Androidの実機確認は後日実施します。
 
 ## 予約作成
 
@@ -24,7 +27,9 @@ https://souunderscore.github.io/so-molkky-live/
 画面上部の「設定」はGoogle連携設定のみです。
 下書きは予約作成画面のボタンを押したときだけ保存し、未保存変更を表示します。旧版でこのブラウザに保存した下書きも読み込めます。画像は保存されないので再選択してください。下書きはこのブラウザだけの保存で、端末間の自動同期はありません。共通設定テンプレートと設定・下書きの引き継ぎは画面から削除しています。
 
-認証トークンはメモリだけに保持します。再読み込み・期限切れ時はGoogleに再接続してください。操作先チャンネルを表示します。
+正式版は認証情報をCloudflareで暗号化して保存し、アクセストークンを必要に応じて自動更新します。端末のセッションは発行から30日間有効です。失効・解除・Cookie削除時は再接続してください。旧版の下書きは別オリジンのため自動移行されません。必要なテキストをコピーしてください。
+
+[正式版の構成・公開手順](docs/worker-auth.md)
 
 [Google連携・公開・データ移行・実機確認手順](docs/pages-migration.md)
 
@@ -47,4 +52,4 @@ npm run build:pages
 
 自動テストはGoogle・YouTubeと実通信せず、実際の予約を作成・変更・削除しません。実アカウント、iPhone Safari、PRISM連携は実機確認が必要です。
 
-mainへの更新で、テスト後にGitHub ActionsからPagesを公開します。GASへの自動同期・デプロイはありません。clasp 3.4.1、jsdom 27.0.1は開発依存として固定しています。
+mainへの更新で、テスト後にGitHub Actionsから旧GitHub Pagesを公開します。Cloudflareの正式版は npm run build:worker:release で作成し、専用Workerへ明示的にデプロイします。GASへの自動同期・デプロイはありません。clasp 3.4.1、jsdom 27.0.1は開発依存として固定しています。
