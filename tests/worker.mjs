@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker,{youtubeTarget} from '../worker/index.mjs';
+import worker,{youtubeTarget,directGoogleIdentity} from '../worker/index.mjs';
 const origin='https://example.workers.dev';
 const env={DB:{prepare(){throw Error('DB must not be accessed for rejected requests');}},GOOGLE_CLIENT_ID:'test',GOOGLE_CLIENT_SECRET:'test',OWNER_EMAIL:'owner@example.com',TOKEN_ENCRYPTION_KEY:'test',GOOGLE_REDIRECT_URI:origin+'/auth/callback',ASSETS:{fetch:()=>new Response('asset')}};
 test('static requests do not need auth',async()=>assert.equal(await (await worker.fetch(new Request(origin+'/'),env)).text(),'asset'));
@@ -61,10 +61,9 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
  globalThis.fetch=async(url,init)=>{
   const u=String(url);
   if(u==='https://oauth2.googleapis.com/token'){
-   if(new URLSearchParams(init.body).get('grant_type')==='authorization_code'){exchanges++;assert.ok(new URLSearchParams(init.body).get('code_verifier'));return Response.json({access_token:'test-access',refresh_token:'test-refresh',expires_in:0,scope:'https://www.googleapis.com/auth/youtube.force-ssl'});}
+   if(new URLSearchParams(init.body).get('grant_type')==='authorization_code'){exchanges++;const verifier=new URLSearchParams(init.body).get('code_verifier');assert.ok(verifier);const nonce=Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('oidc:'+verifier))).toString('base64url');const now=Math.floor(Date.now()/1000);const id_token=mockId({iss:'https://accounts.google.com',aud:cfg.GOOGLE_CLIENT_ID,sub:'test-sub',iat:now,exp:now+3600,nonce,email:'owner@example.com',email_verified:true});return Response.json({access_token:'test-access',refresh_token:'test-refresh',expires_in:0,id_token,scope:'https://www.googleapis.com/auth/youtube.force-ssl'});}
    refreshes++;assert.equal(new URLSearchParams(init.body).get('refresh_token'),'test-refresh');return Response.json({access_token:'refreshed',expires_in:3600});
   }
-  if(u.includes('/userinfo'))return Response.json({email:'owner@example.com',email_verified:true});
   if(u.includes('/channels?'))return Response.json({items:[{id:'channel',snippet:{title:'Test channel'}}]});
   throw Error('Unexpected external request');
  };
@@ -100,4 +99,13 @@ test('validation deployment refuses every YouTube mutation before authentication
  }
  assert.equal((await validation.fetch(new Request(origin+'/'),{})).status,200);
  assert.equal((await validation.fetch(new Request(origin+'/auth/session',{headers:{'X-SO-Live':'1'}}),env)).status,200);
+});
+
+// Mock a response from the fixed HTTPS token endpoint; this helper is not exposed to clients.
+function mockId(claims,alg='RS256'){return [Buffer.from(JSON.stringify({alg})).toString('base64url'),Buffer.from(JSON.stringify(claims)).toString('base64url'),'mockSignature'].join('.');}
+test('direct identity checks audience, issuer, nonce, expiration and token binding',async()=>{
+ const now=Math.floor(Date.now()/1000),base={iss:'https://accounts.google.com',aud:'client',sub:'subject',iat:now,exp:now+3600,nonce:'nonce',email:'owner@example.com',email_verified:true};
+ assert.equal((await directGoogleIdentity(mockId(base),'client','nonce','access')).sub,'subject');
+ for(const changes of [{aud:'wrong'},{iss:'https://wrong.example'},{nonce:'wrong'},{exp:now-1},{azp:'wrong'},{at_hash:'wrong'}])await assert.rejects(directGoogleIdentity(mockId({...base,...changes}),'client','nonce','access'));
+ await assert.rejects(directGoogleIdentity(mockId(base,'none'),'client','nonce','access'));
 });
