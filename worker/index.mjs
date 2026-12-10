@@ -61,28 +61,43 @@ async function start(req,env){
   return json({url:url.href},200,{'Set-Cookie':cookie(STATE,state,FLOW_TTL)});
 }
 async function callback(req,env,url){
+  // Diagnostic codes contain no authorization codes, tokens, email addresses or other credentials.
+  const fail=reason=>redirect('/?auth='+reason,true);
   const state=url.searchParams.get('state')||'', code=url.searchParams.get('code');
-  if(!isKey(state)||state!==readCookie(req,STATE)||!code||url.searchParams.has('error'))return redirect('/?auth=failed',true);
-  const digest=await hash(state);
-  // Atomic consumption prevents a callback being replayed.
-  const flow=await env.DB.prepare('DELETE FROM oauth_flows WHERE id=? AND expires_at>? RETURNING verifier').bind(digest,epoch()).first();
-  if(!flow)return redirect('/?auth=failed',true);
-  const {ok,data}=await googleToken(env,{grant_type:'authorization_code',code,code_verifier:flow.verifier,redirect_uri:env.GOOGLE_REDIRECT_URI});
-  if(!ok||!data.access_token||!data.refresh_token||!String(data.scope||'').split(' ').includes(SCOPE))return redirect('/?auth=failed',true);
-  const user=await bearerJson('https://openidconnect.googleapis.com/v1/userinfo',data.access_token);
-  if(user.email_verified!==true||typeof user.email!=='string'||user.email.toLowerCase()!==env.OWNER_EMAIL.trim().toLowerCase())return redirect('/?auth=denied',true);
-  const channels=await bearerJson('https://www.googleapis.com/youtube/v3/channels?part=id,snippet&mine=true',data.access_token);
-  if(channels.items?.length!==1||!channels.items[0].id)return redirect('/?auth=channel',true);
-  const channel={id:channels.items[0].id,title:channels.items[0].snippet?.title||channels.items[0].id};
-  const sid=random(), id=await hash(sid), expires=epoch()+TTL;
-  const tokens={refresh:data.refresh_token,access:data.access_token,accessExpires:epoch()+Number(data.expires_in||0),channel};
-  const old=readCookie(req,SESSION);
-  const queries=[env.DB.prepare('INSERT INTO sessions(id,encrypted,expires_at) VALUES(?,?,?)').bind(id,await seal(env,tokens,id),expires)];
-  if(isKey(old))queries.push(env.DB.prepare('DELETE FROM sessions WHERE id=?').bind(await hash(old)));
-  await env.DB.batch(queries);
-  const response=redirect('/',true);
-  response.headers.append('Set-Cookie',cookie(SESSION,sid,TTL));
-  return response;
+  if(url.searchParams.has('error'))return fail(url.searchParams.get('error')==='access_denied'?'consent_denied':'google_error');
+  if(!isKey(state)||!code)return fail('callback_invalid');
+  if(state!==readCookie(req,STATE))return fail('state_cookie');
+  let stage='flow';
+  try{
+    const digest=await hash(state);
+    const flow=await env.DB.prepare('DELETE FROM oauth_flows WHERE id=? AND expires_at>? RETURNING verifier').bind(digest,epoch()).first();
+    if(!flow)return fail('flow_expired');
+    stage='token';
+    const {ok,data}=await googleToken(env,{grant_type:'authorization_code',code,code_verifier:flow.verifier,redirect_uri:env.GOOGLE_REDIRECT_URI});
+    if(!ok)return fail(['invalid_client','invalid_grant','redirect_uri_mismatch','unauthorized_client','invalid_scope'].includes(data.error)?'token_'+data.error:'token_rejected');
+    if(!data.access_token)return fail('token_missing');
+    if(!data.refresh_token)return fail('refresh_missing');
+    if(!String(data.scope||'').split(' ').includes(SCOPE))return fail('scope_missing');
+    stage='identity';
+    const user=await bearerJson('https://openidconnect.googleapis.com/v1/userinfo',data.access_token);
+    if(user.email_verified!==true||typeof user.email!=='string'||user.email.toLowerCase()!==env.OWNER_EMAIL.trim().toLowerCase())return fail('denied');
+    stage='youtube';
+    const channels=await bearerJson('https://www.googleapis.com/youtube/v3/channels?part=id,snippet&mine=true',data.access_token);
+    if(channels.items?.length!==1||!channels.items[0].id)return fail('channel');
+    const channel={id:channels.items[0].id,title:channels.items[0].snippet?.title||channels.items[0].id};
+    stage='encryption';
+    const sid=random(), id=await hash(sid), expires=epoch()+TTL;
+    const tokens={refresh:data.refresh_token,access:data.access_token,accessExpires:epoch()+Number(data.expires_in||0),channel};
+    const encrypted=await seal(env,tokens,id);
+    stage='session_store';
+    const old=readCookie(req,SESSION);
+    const queries=[env.DB.prepare('INSERT INTO sessions(id,encrypted,expires_at) VALUES(?,?,?)').bind(id,encrypted,expires)];
+    if(isKey(old))queries.push(env.DB.prepare('DELETE FROM sessions WHERE id=?').bind(await hash(old)));
+    await env.DB.batch(queries);
+    const response=redirect('/',true);
+    response.headers.append('Set-Cookie',cookie(SESSION,sid,TTL));
+    return response;
+  }catch{return fail(stage+'_error');}
 }
 async function load(req,env){
   const sid=readCookie(req,SESSION);
