@@ -1,0 +1,175 @@
+// Same-origin backend for SÖ Live. Google tokens never leave this Worker.
+const SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
+const SESSION = '__Host-so_live_session', STATE = '__Host-so_live_oauth';
+const TTL = 30 * 86400, FLOW_TTL = 600;
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const unb64 = str => Uint8Array.from(atob(str.replace(/-/g,'+').replace(/_/g,'/')), c=>c.charCodeAt(0));
+const random = () => b64(crypto.getRandomValues(new Uint8Array(32)));
+const hash = async value => b64(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(value))));
+const epoch = () => Math.floor(Date.now()/1000);
+const cookie = (name,value,age) => name+'='+value+'; Path=/; Max-Age='+age+'; HttpOnly; Secure; SameSite=Lax';
+const readCookie = (req,name) => (req.headers.get('Cookie')||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(name+'='))?.slice(name.length+1)||'';
+const safeHeaders = {'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
+const json = (value,status=200,headers={}) => new Response(JSON.stringify(value),{status,headers:{...safeHeaders,'Content-Type':'application/json; charset=utf-8',...headers}});
+const problem = (message,status=400) => json({error:{message}},status);
+const redirect = (location,clearState=false) => {const headers=new Headers({...safeHeaders,Location:location});if(clearState)headers.append('Set-Cookie',cookie(STATE,'',0));return new Response(null,{status:303,headers});};
+const isKey = x => /^[A-Za-z0-9_-]{43}$/.test(x);
+async function key(env){
+  const bytes=unb64(env.TOKEN_ENCRYPTION_KEY||'');
+  if(bytes.length!==32)throw Error('Missing token encryption key');
+  return crypto.subtle.importKey('raw',bytes,'AES-GCM',false,['encrypt','decrypt']);
+}
+async function seal(env, value, id){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(id)},await key(env),enc.encode(JSON.stringify(value)));
+  return b64(iv)+'.'+b64(new Uint8Array(ciphertext));
+}
+async function open(env,value,id){
+  const [iv,data]=value.split('.');
+  return JSON.parse(dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(iv),additionalData:enc.encode(id)},await key(env),unb64(data))));
+}
+async function googleToken(env,params){
+  const res=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,client_secret:env.GOOGLE_CLIENT_SECRET,...params}),redirect:'error'});
+  const data=await res.json();
+  return {ok:res.ok,data};
+}
+async function bearerJson(url,token){
+  const res=await fetch(url,{headers:{Authorization:'Bearer '+token},redirect:'error'});
+  if(!res.ok)throw Error('Google verification failed');
+  return res.json();
+}
+function sameOrigin(req,url){
+  return req.headers.get('X-SO-Live')==='1' &&
+    (!req.headers.has('Origin') || req.headers.get('Origin')===url.origin) &&
+    (req.headers.get('Sec-Fetch-Site')||'same-origin')==='same-origin' &&
+    (req.method==='GET'||req.headers.get('Origin')===url.origin);
+}
+function configured(env,url){
+  return !!(env.DB&&env.GOOGLE_CLIENT_ID&&env.GOOGLE_CLIENT_SECRET&&env.OWNER_EMAIL&&env.TOKEN_ENCRYPTION_KEY&&env.GOOGLE_REDIRECT_URI===url.origin+'/auth/callback');
+}
+async function start(req,env){
+  const state=random(), verifier=random(), digest=await hash(state);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM oauth_flows WHERE expires_at <= ?').bind(epoch()),
+    env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(epoch()),
+    env.DB.prepare('INSERT INTO oauth_flows(id,verifier,expires_at) VALUES(?,?,?)').bind(digest,verifier,epoch()+FLOW_TTL)
+  ]);
+  const url=new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  url.search=new URLSearchParams({client_id:env.GOOGLE_CLIENT_ID,redirect_uri:env.GOOGLE_REDIRECT_URI,response_type:'code',scope:'openid email '+SCOPE,access_type:'offline',prompt:'consent',state,code_challenge:await hash(verifier),code_challenge_method:'S256'}).toString();
+  return json({url:url.href},200,{'Set-Cookie':cookie(STATE,state,FLOW_TTL)});
+}
+async function callback(req,env,url){
+  const state=url.searchParams.get('state')||'', code=url.searchParams.get('code');
+  if(!isKey(state)||state!==readCookie(req,STATE)||!code||url.searchParams.has('error'))return redirect('/?auth=failed',true);
+  const digest=await hash(state);
+  // Atomic consumption prevents a callback being replayed.
+  const flow=await env.DB.prepare('DELETE FROM oauth_flows WHERE id=? AND expires_at>? RETURNING verifier').bind(digest,epoch()).first();
+  if(!flow)return redirect('/?auth=failed',true);
+  const {ok,data}=await googleToken(env,{grant_type:'authorization_code',code,code_verifier:flow.verifier,redirect_uri:env.GOOGLE_REDIRECT_URI});
+  if(!ok||!data.access_token||!data.refresh_token||!String(data.scope||'').split(' ').includes(SCOPE))return redirect('/?auth=failed',true);
+  const user=await bearerJson('https://openidconnect.googleapis.com/v1/userinfo',data.access_token);
+  if(user.email_verified!==true||typeof user.email!=='string'||user.email.toLowerCase()!==env.OWNER_EMAIL.trim().toLowerCase())return redirect('/?auth=denied',true);
+  const channels=await bearerJson('https://www.googleapis.com/youtube/v3/channels?part=id,snippet&mine=true',data.access_token);
+  if(channels.items?.length!==1||!channels.items[0].id)return redirect('/?auth=channel',true);
+  const channel={id:channels.items[0].id,title:channels.items[0].snippet?.title||channels.items[0].id};
+  const sid=random(), id=await hash(sid), expires=epoch()+TTL;
+  const tokens={refresh:data.refresh_token,access:data.access_token,accessExpires:epoch()+Number(data.expires_in||0),channel};
+  const old=readCookie(req,SESSION);
+  const queries=[env.DB.prepare('INSERT INTO sessions(id,encrypted,expires_at) VALUES(?,?,?)').bind(id,await seal(env,tokens,id),expires)];
+  if(isKey(old))queries.push(env.DB.prepare('DELETE FROM sessions WHERE id=?').bind(await hash(old)));
+  await env.DB.batch(queries);
+  const response=redirect('/',true);
+  response.headers.append('Set-Cookie',cookie(SESSION,sid,TTL));
+  return response;
+}
+async function load(req,env){
+  const sid=readCookie(req,SESSION);
+  if(!isKey(sid))return null;
+  const id=await hash(sid);
+  const row=await env.DB.prepare('SELECT encrypted,expires_at FROM sessions WHERE id=? AND expires_at>?').bind(id,epoch()).first();
+  if(!row)return null;
+  const value=await open(env,row.encrypted,id);
+  return {id,row,value};
+}
+async function access(env,s){
+  if(s.value.access&&s.value.accessExpires>epoch()+90)return s.value.access;
+  const {ok,data}=await googleToken(env,{grant_type:'refresh_token',refresh_token:s.value.refresh});
+  if(!ok||!data.access_token){
+    if(data.error==='invalid_grant'){await env.DB.prepare('DELETE FROM sessions WHERE id=?').bind(s.id).run();return null;}
+    throw Error('Google refresh temporarily failed');
+  }
+  const next={...s.value,access:data.access_token,refresh:data.refresh_token||s.value.refresh,accessExpires:epoch()+Number(data.expires_in||0)};
+  // Do not restore a deleted or changed session after a concurrent request.
+  const result=await env.DB.prepare('UPDATE sessions SET encrypted=? WHERE id=? AND encrypted=? AND expires_at>?').bind(await seal(env,next,s.id),s.id,s.row.encrypted,epoch()).run();
+  if(!result.meta.changes)throw Error('Session changed; try again');
+  return next.access;
+}
+export function youtubeTarget(path,method,search){
+  const p=new URLSearchParams(search), names=[...p.keys()];
+  const allowed=(keys)=>names.every(k=>keys.includes(k))&&new Set(names).size===names.length;
+  const video=x=>/^[\w-]{11}$/.test(x||'');
+  if(path==='/api/youtube/liveBroadcasts'){
+    const part=p.get('part');
+    if(method==='GET'){
+      if(!allowed(['part','id','mine','broadcastType','maxResults','pageToken'])||part!=='id,snippet,status')return null;
+      if(p.has('id')?(!video(p.get('id'))||names.length!==2):p.get('mine')!=='true'||p.get('broadcastType')!=='all'||p.get('maxResults')!=='50')return null;
+    }else if(method==='POST'){if(!allowed(['part'])||part!=='snippet,status,contentDetails')return null;}
+    else if(method==='PUT'){if(!allowed(['part'])||part!=='snippet,status')return null;}
+    else if(method==='DELETE'){if(!allowed(['id'])||!video(p.get('id')))return null;}
+    else return null;
+    return 'https://www.googleapis.com/youtube/v3/liveBroadcasts?'+p;
+  }
+  if(path==='/api/youtube/thumbnails'&&method==='POST'&&allowed(['uploadType','videoId'])&&p.get('uploadType')==='media'&&video(p.get('videoId')))return 'https://www.googleapis.com/upload/youtube/v3/thumbnails/set?'+p;
+  return null;
+}
+async function proxy(req,env,url,s){
+  const target=youtubeTarget(url.pathname,req.method,url.search);
+  if(!target)return problem('未対応の操作です',404);
+  const contentType=req.headers.get('Content-Type')||'';
+  let body;
+  if(['POST','PUT'].includes(req.method)){
+    const image=url.pathname.endsWith('/thumbnails'),limit=image?2*1024*1024:64*1024;
+    if(image?!['image/jpeg','image/png'].includes(contentType):contentType!=='application/json')return problem('不正なデータ形式');
+    if(Number(req.headers.get('Content-Length')||0)>limit)return problem('データが大きすぎます',413);
+    const reader=req.body?.getReader();if(!reader)return problem('入力がありません');
+    const chunks=[];let size=0;
+    for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>limit){await reader.cancel();return problem('データが大きすぎます',413);}chunks.push(value);}
+    body=new Uint8Array(size);let offset=0;for(const chunk of chunks){body.set(chunk,offset);offset+=chunk.length;}
+  }
+  const token=await access(env,s);
+  if(!token)return problem('Googleへの再接続が必要です',401);
+  // Restrict the destination; do not allow arbitrary proxy URLs or automatic retries of writes.
+  const response=await fetch(target,{method:req.method,headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':contentType}:{})},body,redirect:'error'});
+  if(response.status===401){
+    // No automatic replay; discard the cached access token only.
+    const next={...s.value,accessExpires:0};
+    await env.DB.prepare('UPDATE sessions SET encrypted=? WHERE id=? AND encrypted=?').bind(await seal(env,next,s.id),s.id,s.row.encrypted).run();
+  }
+  return new Response(response.body,{status:response.status,headers:{...safeHeaders,'Content-Type':'application/json; charset=utf-8'}});
+}
+export default {async fetch(req,env){
+  const url=new URL(req.url), path=url.pathname;
+  if(!path.startsWith('/auth/')&&!path.startsWith('/api/'))return env.ASSETS.fetch(req);
+  if(!configured(env,url))return problem('認証設定が完了していません',503);
+  try{
+    if(path==='/auth/callback'&&req.method==='GET'){
+      try{return await callback(req,env,url);}catch{return redirect('/?auth=failed',true);}
+    }
+    if(!sameOrigin(req,url))return problem('許可されていないアクセス',403);
+    if(path==='/auth/start'&&req.method==='POST')return start(req,env);
+    if(path==='/auth/logout'&&req.method==='POST'){
+      const sid=readCookie(req,SESSION);if(isKey(sid))await env.DB.prepare('DELETE FROM sessions WHERE id=?').bind(await hash(sid)).run();
+      return json({ok:true},200,{'Set-Cookie':cookie(SESSION,'',0)});
+    }
+    const s=await load(req,env);
+    if(path==='/auth/session'&&req.method==='GET'){
+      if(!s)return json({connected:false});
+      const token=await access(env,s);if(!token)return json({connected:false},200,{'Set-Cookie':cookie(SESSION,'',0)});
+      return json({connected:true,channel:s.value.channel,expiresAt:s.row.expires_at*1000});
+    }
+    if(!s)return problem('Googleへの再接続が必要です',401);
+    if(path.startsWith('/api/youtube/'))return proxy(req,env,url,s);
+    return problem('未対応の操作です',404);
+  }catch{return problem('認証または通信処理に失敗しました。時間をおいて再試行してください',503);}
+}};
