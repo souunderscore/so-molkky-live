@@ -338,11 +338,11 @@ async function manageGrant(env,s){
   const [read,write]=await Promise.all([bridgeLink(env,BRIDGE_ID),bridgeLink(env,BRIDGE_MANAGE_ID)]);
   return read?.session_id===s.id&&write?.session_id===s.id?write:null;
 }
-async function limitedBridgeJson(req){
-  if(req.headers.get('Content-Type')?.split(';')[0].trim()!=='application/json'||Number(req.headers.get('Content-Length')||0)>196608)throw Error('invalid');
+async function limitedBridgeJson(req,limit=196608){
+  if(req.headers.get('Content-Type')?.split(';')[0].trim()!=='application/json'||Number(req.headers.get('Content-Length')||0)>limit)throw Error('invalid');
   const r=req.body?.getReader();if(!r)throw Error('invalid');
   let size=0,text='';const decoder=new TextDecoder();
-  for(;;){const {done,value}=await r.read();if(done)break;size+=value.byteLength;if(size>196608){await r.cancel();throw Error('invalid');}text+=decoder.decode(value,{stream:true});}
+  for(;;){const {done,value}=await r.read();if(done)break;size+=value.byteLength;if(size>limit){await r.cancel();throw Error('invalid');}text+=decoder.decode(value,{stream:true});}
   return JSON.parse(text+decoder.decode());
 }
 const objectOnly=x=>x&&typeof x==='object'&&!Array.isArray(x);
@@ -351,7 +351,7 @@ const bridgeVideoId=v=>typeof v==='string'&&/^[\w-]{11}$/.test(v);
 const bridgeTitle=v=>typeof v==='string'&&v.trim().length>=1&&v.trim().length<=100;
 const bridgeStart=v=>typeof v==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?\+09:00$/.test(v)&&Number.isFinite(Date.parse(v))&&Date.parse(v)>Date.now()&&new Date(Date.parse(v)+32400000).toISOString().slice(0,16)===v.slice(0,16);
 function validBridgeChanges(input){
-  return exactFields(input,['changes'])&&Array.isArray(input.changes)&&input.changes.length>=1&&input.changes.length<=10&&input.changes.every(c=>{
+  return exactFields(input,['changes','thumbnail'])&&Array.isArray(input.changes)&&input.changes.length>=1&&input.changes.length<=10&&(input.thumbnail===undefined||input.changes.every(c=>c?.action==='create')&&exactFields(input.thumbnail,['mime','base64'])&&['image/jpeg','image/png'].includes(input.thumbnail.mime)&&typeof input.thumbnail.base64==='string'&&input.thumbnail.base64.length<=700000)&&input.changes.every(c=>{
     if(!objectOnly(c))return false;
     if(c.action==='update')return exactFields(c,['action','id','title','scheduledStartTime'])&&bridgeVideoId(c.id)&&(c.title!==undefined||c.scheduledStartTime!==undefined)&&(c.title===undefined||bridgeTitle(c.title))&&(c.scheduledStartTime===undefined||bridgeStart(c.scheduledStartTime));
     if(c.action==='delete')return exactFields(c,['action','id'])&&bridgeVideoId(c.id);
@@ -364,7 +364,7 @@ async function bridgeUpdate(req,env,url,operation){
   if(!await bridgeAuthorized(req,env))return problem('許可されていないアクセス',401);
   if(env.TEST_ONLY==='1')return problem('検証環境では無効です',403);
   if(url.search)return problem('不正なリクエストです',400);
-  let args;try{args=await limitedBridgeJson(req);}catch{return problem('入力形式が不正です',400);}
+  let args;try{args=await limitedBridgeJson(req,operation==='preview'?950000:196608);}catch{return problem('入力形式が不正です',400);}
   if(operation==='preview'&&!validBridgeChanges(args))return problem('1〜10件の作成・更新・削除を正しい形式で指定してください。時刻は+09:00付き、作成時は公開設定が必須です。',400);
   if(operation==='apply'&&(!exactFields(args,['planId','confirmed'])||args.confirmed!==true||typeof args.planId!=='string'||!/^[-a-f0-9]{36}$/.test(args.planId)))return problem('変更プレビューを確認したうえで承認してください',400);
   const link=await bridgeLink(env,BRIDGE_ID),s=link?await loadById(env,link.session_id):null;
@@ -384,6 +384,7 @@ async function bridgeUpdate(req,env,url,operation){
       const current=await loadById(env,s.id);
       if(!current)return problem('接続が解除されました',401);
       if(target.pathname==='/api/youtube/liveBroadcasts'&&(r.method==='GET'||r.method==='PUT'&&edit||r.method==='DELETE'&&manage))return proxy(r,env,target,current);
+      if(target.pathname==='/api/youtube/thumbnails'&&r.method==='POST'&&manage)return proxy(r,env,target,current);
       if(target.pathname==='/api/reservations/create'&&r.method==='POST'&&manage){
         const token=await access(env,current);if(!token)return problem('Googleへの再接続が必要です',401);
         if(!await active())return problem('連携が解除されました',403);
@@ -391,7 +392,7 @@ async function bridgeUpdate(req,env,url,operation){
         return ledger(r,env.DB,current.value.channel.id,(target,init)=>googleFetch(target,{...init,headers:{...init.headers,Authorization:'Bearer '+token}}),false);
       }
       return problem('許可されていない操作です',403);
-    },checkLiveDuplicates:true});
+    },checkLiveDuplicates:true,allowThumbnail:true});
   try{
     if(operation==='preview'){
       const plan=await actions.preview(args);

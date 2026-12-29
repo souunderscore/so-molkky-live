@@ -56,7 +56,7 @@ test('uncertain write is shared and cannot be cleared while in flight',async()=>
  db.raw.close();
 });
 test('OAuth callback, encrypted storage, automatic token refresh and logout',async()=>{
- const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0, targetChannel='channel', targetStatus='ready', deletes=0, updates=0, creates=0, created=null, title='Existing broadcast', startTime='2026-12-29T02:00:00Z';
+ const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0, targetChannel='channel', targetStatus='ready', deletes=0, updates=0, creates=0, uploads=0, created=null, title='Existing broadcast', startTime='2026-12-29T02:00:00Z';
  const cfg={...env,DB:db,TOKEN_ENCRYPTION_KEY:Buffer.alloc(32,1).toString('base64url'),SITE_BRIDGE_SECRET:'a'.repeat(64)};
  globalThis.fetch=async(url,init)=>{
   const u=String(url);
@@ -72,6 +72,12 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   if(u.includes('/liveBroadcasts?')&&init.method==='POST'){
    creates++;const body=JSON.parse(init.body);assert.equal(body.status.privacyStatus,'private');assert.equal(body.contentDetails.enableAutoStart,false);
    created={id:'abcdefghijm',snippet:{channelId:'channel',...body.snippet},status:{...body.status,lifeCycleStatus:'ready'}};return Response.json(created);
+  }
+  if(u.includes('/thumbnails/set?')&&init.method==='POST'){
+   uploads++;assert.equal(new URL(u).searchParams.get('videoId'),created.id);
+   assert.equal(init.headers['Content-Type'],'image/jpeg');
+   assert.deepEqual(Array.from(init.body),[255,216,255,...Array(15).fill(0)]);
+   return Response.json({items:[{default:{url:'https://example.test/thumb'}}]});
   }
   if(u.includes('/liveBroadcasts?')&&init.method==='PUT'){updates++;const body=JSON.parse(new TextDecoder().decode(init.body));assert.equal(body.id,'abcdefghijk');assert.equal(body.snippet.description,'keep original description');assert.equal(body.status.privacyStatus,'public');title=body.snippet.title;startTime=body.snippet.scheduledStartTime;return Response.json({id:'abcdefghijk',snippet:{channelId:targetChannel,title,scheduledStartTime:startTime},status:{privacyStatus:'public',lifeCycleStatus:targetStatus}});}
   if(u.includes('/liveBroadcasts?')&&init.method==='DELETE'){deletes++;if(new URL(u).searchParams.get('id')===created?.id)created=null;return new Response(null,{status:204});}
@@ -171,13 +177,17 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   assert.equal((await tool('preview',change)).status,403);
   assert.equal((await tool('preview',{changes:[{...creation,privacy:undefined}]})).status,400);
   assert.equal((await tool('preview',{changes:[creation,creation]})).status,409);
-  const cp=await (await tool('preview',{changes:[creation]})).json();
+  const thumbnail={mime:'image/jpeg',base64:Buffer.from([255,216,255,...Array(15).fill(0)]).toString('base64')};
+  assert.equal((await tool('preview',{changes:[creation],thumbnail:{...thumbnail,base64:'aaaaaaaaaaaaaaaaaaaaaaaa'}})).status,409);
+  assert.equal((await tool('preview',{changes:[{action:'delete',id:'abcdefghijk'}],thumbnail})).status,400);
+  const cp=await (await tool('preview',{changes:[creation],thumbnail})).json();
+  assert.equal(cp.changes[0].after.thumbnail.bytes,18);assert.equal(cp.changes[0].after.thumbnail.sha256.length,64);assert.equal(uploads,0);
   assert.ok(cp.planId);assert.equal(cp.changes[0].after.privacy,'private');assert.equal(creates,0);
   assert.equal((await tool('apply',{planId:cp.planId,confirmed:false})).status,400);
   const cresult=await (await tool('apply',{planId:cp.planId,confirmed:true})).json();
   assert.equal(cresult.results[0].status,'success');assert.equal(cresult.results[0].url,'https://www.youtube.com/watch?v=abcdefghijm');
-  assert.equal(creates,1);
-  assert.equal((await tool('apply',{planId:cp.planId,confirmed:true})).status,409);
+  assert.equal(creates,1);assert.equal(uploads,1);assert.equal(cresult.results[0].thumbnailState,'ok');
+  assert.equal((await tool('apply',{planId:cp.planId,confirmed:true})).status,409);assert.equal(uploads,1);
   assert.equal((await tool('preview',{changes:[creation]})).status,409);assert.equal(creates,1);
   const dp=await (await tool('preview',{changes:[{action:'delete',id:'abcdefghijm'}]})).json();
   assert.equal(dp.changes[0].before.title,creation.title);assert.equal(deletes,0);
@@ -251,4 +261,24 @@ test('production bundle permits normal public create through ledger, not direct 
  const app=bundledApp({'/index.html':{type:'text/html',content:'release'}},{testOnly:false});
  assert.equal(await (await app.fetch(new Request(origin+'/'),{})).text(),'release');
  assert.equal((await app.fetch(new Request(origin+'/constructor'),{})).status,404);
+});
+
+test('thumbnail failure does not misreport or replay a created reservation',async()=>{
+ const db=database();
+ const {makeMcpActions}=await import('../worker/mcp-actions.mjs');
+ let creates=0,uploads=0;
+ const actions=makeMcpActions({db,origin,sid:'thumb-test',channel:'channel',writesEnabled:true,allowThumbnail:true,dispatch:async request=>{
+   if(request.url.includes('/reservations/create')){creates++;return Response.json({id:'abcdefghijk'});}
+   if(request.url.includes('/thumbnails?')){uploads++;return new Response(null,{status:403});}
+   throw Error('Unexpected request');
+ }});
+ try{
+  const thumbnail={mime:'image/jpeg',base64:Buffer.from([255,216,255,...Array(15).fill(0)]).toString('base64')};
+  const p=await actions.preview({changes:[{action:'create',title:'Thumbnail failure test',scheduledStartTime:new Date(Date.now()+3600000).toISOString().replace(/\.\d{3}Z$/,'Z'),privacy:'private'}],thumbnail});
+  assert.equal(creates,0);assert.equal(uploads,0);
+  const result=await actions.apply({planId:p.planId,confirmed:true});
+  assert.equal(result.results[0].status,'success');assert.equal(result.results[0].thumbnailState,'error');assert.equal(result.results[0].id,'abcdefghijk');
+  await assert.rejects(actions.apply({planId:p.planId,confirmed:true}));
+  assert.equal(creates,1);assert.equal(uploads,1);
+ }finally{db.raw.close();}
 });

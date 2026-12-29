@@ -19,7 +19,15 @@ function assertStart(s){if(!validStart(s)||Date.parse(s)<=Date.now())throw Error
 function assertPrivacy(p){if(!privacy.has(p))throw Error('公開設定が不正です。');return p;}
 function assertDescription(d){if(typeof d!=='string'||d.length>4900)throw Error('説明文は4900文字以内です。');return d;}
 function owns(b, channel){return vid(b?.id)&&b.snippet?.channelId===channel&&typeof b.snippet?.title==='string'&&!!b.status;}
-export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled,checkLiveDuplicates=false}){
+// A shared thumbnail is stored once, inside the expiring one-time preview plan.
+export function decodeThumbnail(image){
+ if(!image||typeof image!=='object'||Array.isArray(image)||Object.keys(image).some(k=>!['mime','base64'].includes(k))||!['image/jpeg','image/png'].includes(image.mime)||typeof image.base64!=='string'||image.base64.length>700000||image.base64.length%4!==0||! /^[A-Za-z0-9+/]+={0,2}$/.test(image.base64))throw Error('サムネイルは512KiB以下のJPEGまたはPNGを指定してください。');
+ const bytes=Uint8Array.from(atob(image.base64),c=>c.charCodeAt(0));
+ const magic=image.mime==='image/jpeg'?[255,216,255]:[137,80,78,71,13,10,26,10];
+ if(bytes.length<16||bytes.length>524288||!magic.every((v,i)=>bytes[i]===v))throw Error('サムネイルのデータ形式が不正です。');
+ return bytes;
+}
+export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled,checkLiveDuplicates=false,allowThumbnail=false}){
  const send=(path,method,body)=>dispatch(makeReq(origin,path,method,body));
  const get=async id=>{
    if(!vid(id))throw Error('動画IDが不正です。');
@@ -57,8 +65,15 @@ export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled,che
      if(current.items.some(b=>b.title.trim()===s.title&&Date.parse(b.scheduledStartTime)===Date.parse(s.scheduledStartTime)))throw Error('同じタイトル・時刻の予約がすでに存在します。');
    }
  }
- const preview=async({changes})=>{
+ const preview=async({changes,thumbnail})=>{
    if(!Array.isArray(changes)||!changes.length||changes.length>10)throw Error('1〜10件ずつ指定してください。');
+   let thumbInfo;
+   if(thumbnail!==undefined){
+     if(!allowThumbnail||changes.some(c=>c.action!=='create'))throw Error('共通サムネイルは新規作成プランにのみ指定できます。');
+     const bytes=decodeThumbnail(thumbnail);
+     const sha256=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join('');
+     thumbInfo={mime:thumbnail.mime,bytes:bytes.length,sha256};
+   }
    const seen=new Set(),createKeys=new Set(),plan=[],summary=[];
    for(const c of changes){
      if(c.action==='create'){
@@ -66,7 +81,7 @@ export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled,che
        const createKey=title+'\n'+scheduledStartTime;if(createKeys.has(createKey))throw Error('同一タイトル・時刻の作成が重複しています。');createKeys.add(createKey);
        const body={snippet:{title,description,scheduledStartTime},status:{privacyStatus,selfDeclaredMadeForKids:false},contentDetails:{enableAutoStart:false,enableAutoStop:false,enableDvr:true}};
        plan.push({action:'create',requestId:crypto.randomUUID(),body});
-       summary.push({action:'create',after:{title,scheduledStartTime,description,privacy:privacyStatus}});
+       summary.push({action:'create',after:{title,scheduledStartTime,description,privacy:privacyStatus,...(thumbInfo?{thumbnail:thumbInfo}:{})}});
        continue;
      }
      if(!['update','delete'].includes(c.action)||seen.has(c.id))throw Error('操作または動画IDが重複・不正です。');
@@ -87,7 +102,7 @@ export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled,che
    }
    await assertNoLiveDuplicates(plan);
    const id=crypto.randomUUID();
-   await db.batch([db.prepare('DELETE FROM mcp_plans WHERE expires_at<=?').bind(epoch()),db.prepare('INSERT INTO mcp_plans(id,session_id,channel_id,plan,expires_at) VALUES(?,?,?,?,?)').bind(id,sid,channel,JSON.stringify(plan),epoch()+600)]);
+   await db.batch([db.prepare('DELETE FROM mcp_plans WHERE expires_at<=?').bind(epoch()),db.prepare('INSERT INTO mcp_plans(id,session_id,channel_id,plan,expires_at) VALUES(?,?,?,?,?)').bind(id,sid,channel,JSON.stringify(thumbnail===undefined?plan:{operations:plan,thumbnail}),epoch()+600)]);
    return {planId:id,expiresInSeconds:600,writesEnabled,changes:summary,warning:'未実行です。変更内容・削除対象をユーザーに提示し、明示的な承認後のみ apply を実行してください。'};
  };
  const apply=async({planId,confirmed})=>{
@@ -96,7 +111,11 @@ export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled,che
    // DELETE RETURNING is atomic in D1: never replay an accepted plan.
    const row=await db.prepare('DELETE FROM mcp_plans WHERE id=? AND session_id=? AND channel_id=? AND expires_at>? RETURNING plan').bind(planId,sid,channel,epoch()).first();
    if(!row)throw Error('確認内容が期限切れ・実行済みです。予約一覧を再取得してください。');
-   const plan=JSON.parse(row.plan);
+   const parsed=JSON.parse(row.plan);
+   const plan=Array.isArray(parsed)?parsed:parsed.operations;
+   const thumbnail=Array.isArray(parsed)?undefined:parsed.thumbnail;
+   if(thumbnail&&!allowThumbnail)throw Error('サムネイル設定は許可されていません。');
+   const thumbnailBytes=thumbnail?decodeThumbnail(thumbnail):null;
    await assertNoLiveDuplicates(plan);
    // All existing targets are checked before any write. During execution check each again.
    for(const p of plan)if(p.id&&snapshot(await get(p.id))!==p.snapshot)throw Error('予約が確認時点から変更されています。変更内容を作り直してください。');
@@ -108,7 +127,17 @@ export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled,che
        const res=p.action==='create'?await send('/api/reservations/create','POST',{requestId:p.requestId,body:p.body}):p.action==='update'?await send(api+'?part=snippet,status','PUT',p.body):await send(api+'?id='+p.id,'DELETE');
        if(!res.ok)throw Error('HTTP '+res.status);
        const b=p.action==='delete'?null:await res.json();
-       results.push({action:p.action,id:p.id||b.id,status:'success',url:p.action==='delete'?undefined:'https://www.youtube.com/watch?v='+(p.id||b.id)});
+       const result={action:p.action,id:p.id||b.id,status:'success',url:p.action==='delete'?undefined:'https://www.youtube.com/watch?v='+(p.id||b.id)};
+       if(p.action==='create'&&thumbnailBytes){
+         // The reservation is already created. Thumbnail failure must never trigger a create retry.
+         try{
+           if(!vid(b.id))throw Error('video ID');
+           const upload=await dispatch(new Request(origin+'/api/youtube/thumbnails?uploadType=media&videoId='+b.id,{method:'POST',headers:{'Content-Type':thumbnail.mime},body:thumbnailBytes}));
+           result.thumbnailState=upload.ok?'ok':'error';
+         }catch{result.thumbnailState='error';}
+         if(result.thumbnailState==='error')result.thumbnailMessage='予約は作成済みです。サムネイルのみ未確認または失敗しました。予約を再作成しないでください。';
+       }
+       results.push(result);
      }catch{
        results.push({action:p.action,id:p.id,status:'needs_review',message:'結果が不明、または変更に失敗しました。一覧を再取得してください。'});
        for(const rest of plan.slice(i+1))results.push({action:rest.action,id:rest.id,status:'not_attempted'});

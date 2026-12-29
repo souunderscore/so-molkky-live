@@ -72,3 +72,6 @@ only explicitly approved, unchanged, owner-channel waiting videos are eligible.
 The plan is single-use and bound to the exact grant generations. Revoking either grant,
 relinking or signing out invalidates plans. No enabling of global MCP_WRITE_ENABLED is needed.
 Existing D1 tables are reused; no migration is required.
+
+### 共通サムネイル付き新規予約
+Site bridge の preview に任意の `thumbnail: {mime, base64}` を渡せます。全件が create のプランに限定し、JPEG/PNG の実データ（512 KiB以下）を一度だけ期限付きプランに保存します。プレビューは画像の MIME、バイト数、SHA-256 を返すだけで、YouTube への変更はありません。利用者が画像と新規予約の内容を明示的に承認してから、作成成功で得た本人の配信待機中動画IDにのみ画像をアップロードします。アップロードに失敗した場合は予約の成功と `thumbnailState: error` を区別し、予約を再作成しないでください。旧プランは配列形式も読めます。添付画像は公開リポジトリに保存しません。
