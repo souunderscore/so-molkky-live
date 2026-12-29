@@ -283,9 +283,10 @@ export async function mcpDispatch(req,env,sessionId){
   }catch{return problem('認証または通信処理に失敗しました。時間をおいて再試行してください',503);}
 }
 // Mobile Site bridge: fixed owner-private client, explicit browser approval,
-// independent secret, live session binding, and GET-only reservation access.
+// independent secret, live session binding, and separately approved title/time updates.
 const BRIDGE='/api/site-bridge/';
 const BRIDGE_ID='so-live-owner-site-v1';
+const BRIDGE_UPDATE_ID='so-live-owner-site-update-v1';
 const BRIDGE_CSRF='__Host-so_live_bridge_csrf';
 const bridgeEscape=x=>String(x).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 function bridgePage(body,status=200,csrf){
@@ -325,7 +326,65 @@ function validBridgeDate(date){
   if(!/^\d{4}-\d\d-\d\d$/.test(date))return false;
   const d=new Date(date+'T00:00:00Z');return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===date;
 }
+// A separate grant does not upgrade existing read-only consent. Bind plans to
+// its generation so they are invalidated on revoke, relink, or reapproval.
+const bridgeLink=(env,id)=>env.DB.prepare('SELECT session_id,linked_at FROM site_bridge_links WHERE id=?').bind(id).first();
+async function updateGrant(env,s){
+  const [read,write]=await Promise.all([bridgeLink(env,BRIDGE_ID),bridgeLink(env,BRIDGE_UPDATE_ID)]);
+  return read?.session_id===s.id&&write?.session_id===s.id?write:null;
+}
+async function limitedBridgeJson(req){
+  if(req.headers.get('Content-Type')?.split(';')[0].trim()!=='application/json'||Number(req.headers.get('Content-Length')||0)>16384)throw Error('invalid');
+  const r=req.body?.getReader();if(!r)throw Error('invalid');
+  let size=0,text='';const decoder=new TextDecoder();
+  for(;;){const {done,value}=await r.read();if(done)break;size+=value.byteLength;if(size>16384){await r.cancel();throw Error('invalid');}text+=decoder.decode(value,{stream:true});}
+  return JSON.parse(text+decoder.decode());
+}
+const objectOnly=x=>x&&typeof x==='object'&&!Array.isArray(x);
+const exactFields=(x,allowed)=>objectOnly(x)&&Object.keys(x).every(k=>allowed.includes(k));
+function validTitleUpdates(input){
+  return exactFields(input,['changes'])&&Array.isArray(input.changes)&&input.changes.length>=1&&input.changes.length<=10&&input.changes.every(c=>
+    exactFields(c,['action','id','title','scheduledStartTime'])&&c.action==='update'&&typeof c.id==='string'&&/^[\w-]{11}$/.test(c.id)&&
+    (c.title!==undefined||c.scheduledStartTime!==undefined)&&
+    (c.title===undefined||(typeof c.title==='string'&&c.title.trim().length>=1&&c.title.trim().length<=100))&&
+    (c.scheduledStartTime===undefined||(typeof c.scheduledStartTime==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?\+09:00$/.test(c.scheduledStartTime)&&Number.isFinite(Date.parse(c.scheduledStartTime))&&Date.parse(c.scheduledStartTime)>Date.now()&&new Date(Date.parse(c.scheduledStartTime)+32400000).toISOString().slice(0,16)===c.scheduledStartTime.slice(0,16))));
+}
+async function bridgeUpdate(req,env,url,operation){
+  if(req.method!=='POST')return problem('POSTのみ対応しています',405);
+  if(!await bridgeAuthorized(req,env))return problem('許可されていないアクセス',401);
+  if(env.TEST_ONLY==='1')return problem('検証環境では無効です',403);
+  if(url.search)return problem('不正なリクエストです',400);
+  let args;try{args=await limitedBridgeJson(req);}catch{return problem('入力形式が不正です',400);}
+  if(operation==='preview'&&!validTitleUpdates(args))return problem('タイトル・開始時刻のみ、1〜10件の待機中予約を指定してください。時刻は+09:00付きで指定します。',400);
+  if(operation==='apply'&&(!exactFields(args,['planId','confirmed'])||args.confirmed!==true||typeof args.planId!=='string'||!/^[-a-f0-9]{36}$/.test(args.planId)))return problem('変更プレビューを確認したうえで承認してください',400);
+  const link=await bridgeLink(env,BRIDGE_ID),s=link?await loadById(env,link.session_id):null;
+  if(!s)return json({connected:false,code:'needs_connection'},401);
+  const grant=await updateGrant(env,s);
+  if(!grant)return json({code:'needs_update_permission',message:'SÖ Liveでタイトル・開始時刻の編集連携を許可してください。'},403);
+  const active=async()=>{const current=await updateGrant(env,s);return current?.linked_at===grant.linked_at&&!!await loadById(env,s.id);};
+  const actions=makeMcpActions({db:env.DB,origin:url.origin,sid:'site-update:'+s.id+':'+grant.linked_at,channel:s.value.channel.id,writesEnabled:true,
+    dispatch:async r=>{
+      const target=new URL(r.url);
+      if(target.origin!==url.origin||target.pathname!=='/api/youtube/liveBroadcasts'||!['GET','PUT'].includes(r.method)||!await active())return problem('許可されていない操作です',403);
+      if(r.method==='PUT'&&operation!=='apply')return problem('プレビューでは変更を行いません',403);
+      // This narrowly scoped path does not enable the direct MCP global write flag.
+      // proxy() checks owner, waiting state and updates the shared ledger.
+      const current=await loadById(env,s.id);
+      if(!current)return problem('接続が解除されました',401);
+      return proxy(r,env,target,current);
+    }});
+  try{
+    if(operation==='preview'){
+      const plan=await actions.preview(args);
+      if(!await active())return problem('編集連携が解除されました',403);
+      return json(plan);
+    }
+    return json(await actions.apply(args));
+  }catch{return json({code:operation==='preview'?'preview_failed':'apply_unconfirmed',message:operation==='preview'?'対象の予約・開始時刻・接続状態を確認してください。':'変更を確認できませんでした。一覧を再取得してください。同じプレビューを再送しないでください。'},409);}
+}
 async function bridge(req,env,url){
+  if(url.pathname===BRIDGE+'preview')return bridgeUpdate(req,env,url,'preview');
+  if(url.pathname===BRIDGE+'apply')return bridgeUpdate(req,env,url,'apply');
   if(url.pathname===BRIDGE+'reservations'){
     if(req.method!=='GET')return problem('閲覧専用です',405);
     if(!await bridgeAuthorized(req,env))return problem('許可されていないアクセス',401);
@@ -347,7 +406,7 @@ async function bridge(req,env,url){
       // Do not release results if access was revoked while the fetch was in progress.
       const active=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
       if(active?.session_id!==s.id||!await loadById(env,s.id))return json({connected:false,code:'needs_connection'},401);
-      return json({connected:true,date,channel:s.value.channel.title,...result});
+      return json({connected:true,date,channel:s.value.channel.title,...result,updateEnabled:env.TEST_ONLY!=='1'&&!!await updateGrant(env,s)});
     }catch{
       if(!await loadById(env,s.id))return json({connected:false,code:'needs_connection'},401);
       return problem('予約一覧の取得に失敗しました。SÖ LiveでGoogle接続をご確認ください。',503);
@@ -359,8 +418,10 @@ async function bridge(req,env,url){
     if(!s)return bridgePage('<p>まずSÖ LiveのGoogleアカウントにログインしてください。</p><form method="post" action="'+BRIDGE+'login">'+input+'<button>Googleに接続する</button></form>',200,csrf);
     const link=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
     const linked=link?.session_id===s.id;
-    return bridgePage('<p>接続先：自分専用の SÖ Live 接続テスト（ChatGPT）</p><p>チャンネル：<strong>'+bridgeEscape(s.value.channel.title)+'</strong></p><p>許可するのは配信待機中の予約一覧の閲覧だけです。作成・編集・削除はできません。ログアウト・セッション期限切れで無効になります。</p>'+
+    const editable=linked&&!!await updateGrant(env,s);
+    return bridgePage('<p>接続先：自分専用の SÖ Live 接続テスト（ChatGPT）</p><p>チャンネル：<strong>'+bridgeEscape(s.value.channel.title)+'</strong></p><p>閲覧と編集の許可は別です。編集は配信待機中のタイトル・開始時刻だけが対象で、ChatGPTで変更内容を確認してから実行します。作成・削除・公開設定変更はできません。ログアウト・セッション期限切れで無効になります。</p>'+
       (linked?'<p><strong>読み取り連携済み</strong>。ChatGPTへ戻り、予約一覧を取得してください。</p>':'<form method="post" action="'+BRIDGE+'approve">'+input+'<button>予約の閲覧を許可する</button></form>')+
+      (linked&&env.TEST_ONLY!=='1'?(editable?'<p><strong>タイトル・開始時刻の編集連携済み</strong></p><form method="post" action="'+BRIDGE+'revoke-update">'+input+'<button class="secondary">編集連携だけ解除する</button></form>':'<form method="post" action="'+BRIDGE+'approve-update">'+input+'<button>タイトル・開始時刻の編集を許可する</button></form>'):'')+
       (link?'<form method="post" action="'+BRIDGE+'revoke">'+input+'<button class="secondary">連携を解除する</button></form>':'')+'<p><a href="/">SÖ Liveに戻る</a></p>',200,csrf);
   }
   if(!await bridgeFormVerified(req,url))return bridgeRetry('セキュリティ確認ができませんでした。連携画面を開き直してください。');
@@ -369,11 +430,21 @@ async function bridge(req,env,url){
   if(!s)return bridgeRetry('Googleへの再接続が必要です。',401);
   if(url.pathname===BRIDGE+'approve'){
     if(!env.SITE_BRIDGE_SECRET||!await access(env,s))return bridgeRetry('Googleへの再接続が必要です。',401);
-    await env.DB.prepare('INSERT INTO site_bridge_links(id,session_id,linked_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, linked_at=excluded.linked_at').bind(BRIDGE_ID,s.id,epoch()).run();
+    await env.DB.batch([env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_UPDATE_ID),env.DB.prepare('INSERT INTO site_bridge_links(id,session_id,linked_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, linked_at=excluded.linked_at').bind(BRIDGE_ID,s.id,epoch())]);
+    return clearBridgeCsrf(redirect(BRIDGE+'connect'));
+  }
+  if(url.pathname===BRIDGE+'approve-update'){
+    const read=await bridgeLink(env,BRIDGE_ID);
+    if(env.TEST_ONLY==='1'||!env.SITE_BRIDGE_SECRET||read?.session_id!==s.id||!await access(env,s))return bridgeRetry('先にこの端末で閲覧連携を許可してください。',403);
+    await env.DB.prepare('INSERT INTO site_bridge_links(id,session_id,linked_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, linked_at=excluded.linked_at').bind(BRIDGE_UPDATE_ID,s.id,Date.now()).run();
+    return clearBridgeCsrf(redirect(BRIDGE+'connect'));
+  }
+  if(url.pathname===BRIDGE+'revoke-update'){
+    await env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_UPDATE_ID).run();
     return clearBridgeCsrf(redirect(BRIDGE+'connect'));
   }
   if(url.pathname===BRIDGE+'revoke'){
-    await env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).run();
+    await env.DB.batch([env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_UPDATE_ID),env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID)]);
     return clearBridgeCsrf(redirect(BRIDGE+'connect'));
   }
   return problem('未対応の操作です',404);

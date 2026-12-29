@@ -47,3 +47,16 @@ and does not expose Google tokens or session identifiers. Apply the updated
 `worker/schema.sql` before deployment. Keep `MCP_WRITE_ENABLED=0` for this stage.
 
 Mobile form approval uses a fresh host-only, Secure, HttpOnly, SameSite=Strict CSRF cookie and matching hidden form token. Known foreign origins and cross-site submissions are rejected; Safari's null/omitted Origin is safe only with the matching token.
+
+## Mobile Site: separate title/time update grant
+The existing read-only consent remains read-only. An authenticated owner can separately
+enable title and scheduled start time edits on the same /api/site-bridge/connect page.
+The owner can revoke edit access without revoking reads. The read link and the edit
+grant are checked at each request and both are disabled on logout or session expiry.
+Only the Site's authenticated bridge can preview or apply updates (POST /api/site-bridge/preview,
+POST /api/site-bridge/apply). No direct MCP write flag is enabled. Preview stores a
+single-use, ten-minute plan tied to the grant generation. Apply requires explicit
+confirmation and rejects stale, already used or revoked plans. Only waiting videos
+on the linked owner channel may be edited; no create, delete, description or privacy changes
+can be requested. Existing video IDs and links are preserved. All tests use mocked
+Google/YouTube responses. The existing D1 table is reused; no migrations are needed.
