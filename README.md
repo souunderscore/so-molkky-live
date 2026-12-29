@@ -33,6 +33,10 @@ iPhone・AndroidのブラウザからYouTubeライブの予約をまとめて作
 
 [Google連携・公開・データ移行・実機確認手順](docs/pages-migration.md)
 
+## ChatGPT連携
+
+[MCP接続・安全な段階リリース](docs/chatgpt-mcp.md)
+
 ## 開発とテスト
 
 Node.js 24以上を使用します。

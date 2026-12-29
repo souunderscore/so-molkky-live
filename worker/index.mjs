@@ -1,7 +1,7 @@
 // Same-origin backend for SÖ Live. Google tokens never leave this Worker.
 import {ledger,markDeleted,markUpdated} from './reservations.mjs';
 const SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
-const SESSION = '__Host-so_live_session', STATE = '__Host-so_live_oauth';
+const SESSION = '__Host-so_live_session', STATE = '__Host-so_live_oauth', MCP_RETURN = '__Host-so_live_mcp_return';
 const TTL = 30 * 86400, FLOW_TTL = 600;
 const enc = new TextEncoder(), dec = new TextDecoder();
 const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
@@ -134,7 +134,15 @@ async function callback(req,env,url){
     const queries=[env.DB.prepare('INSERT INTO sessions(id,encrypted,expires_at) VALUES(?,?,?)').bind(id,encrypted,expires)];
     if(isKey(old))queries.push(env.DB.prepare('DELETE FROM sessions WHERE id=?').bind(await hash(old)));
     await env.DB.batch(queries);
-    const response=redirect('/',true);
+    let next='/';
+    const returnCookie=readCookie(req,MCP_RETURN);
+    try {
+      const split=returnCookie.indexOf('.'),savedState=returnCookie.slice(0,split),encoded=returnCookie.slice(split+1);
+      const dest=new URL(decodeURIComponent(encoded),url.origin);
+      if(savedState===state&&dest.origin===url.origin&&dest.pathname==='/oauth/authorize')next=dest.pathname+dest.search;
+    }catch{}
+    const response=redirect(next,true);
+    response.headers.append('Set-Cookie',cookie(MCP_RETURN,'',0));
     response.headers.append('Set-Cookie',cookie(SESSION,sid,TTL));
     return response;
   }catch(e){return fail(stage==='token'&&e instanceof TokenTransportError?e.code:stage==='youtube'&&e instanceof GoogleApiError?'youtube_'+e.code:stage+'_error');}
@@ -142,7 +150,10 @@ async function callback(req,env,url){
 async function load(req,env){
   const sid=readCookie(req,SESSION);
   if(!isKey(sid))return null;
-  const id=await hash(sid);
+  return loadById(env,await hash(sid));
+}
+async function loadById(env,id){
+  if(!isKey(id))return null;
   const row=await env.DB.prepare('SELECT encrypted,expires_at FROM sessions WHERE id=? AND expires_at>?').bind(id,epoch()).first();
   if(!row)return null;
   const value=await open(env,row.encrypted,id);
@@ -230,6 +241,41 @@ async function proxy(req,env,url,s){
     if(req.method==='PUT')await markUpdated(env.DB,s.value.channel.id,await response.clone().json());
   }
   return new Response(response.body,{status:response.status,headers:{...safeHeaders,'Content-Type':'application/json; charset=utf-8'}});
+}
+// MCP's OAuth grant is bound to the existing authenticated browser session's
+// hashed ID; a browser logout or expired/revoked Google session disables it.
+export async function mcpSession(req,env){
+  if(!configured(env,new URL(req.url)))return null;
+  const s=await load(req,env);
+  if(!s||!await access(env,s))return null;
+  return {id:s.id,channel:s.value.channel};
+}
+export async function mcpLogin(req,env){
+  const url=new URL(req.url);
+  if(!configured(env,url)||req.method!=='POST'||req.headers.get('Origin')!==url.origin)return problem('許可されていないアクセス',403);
+  if(Number(req.headers.get('Content-Length')||0)>8000)return problem('不正な入力',400);
+  const form=new URLSearchParams(await req.text()),dest=new URL(form.get('return')||'/',url.origin);
+  if(dest.origin!==url.origin||dest.pathname!=='/oauth/authorize'||encodeURIComponent(dest.pathname+dest.search).length>3400)return problem('不正な認証先',400);
+  const response=await start(req,env),auth=new URL((await response.json()).url);
+  const headers=new Headers({...safeHeaders,Location:auth.href});
+  headers.append('Set-Cookie',response.headers.get('Set-Cookie'));
+  headers.append('Set-Cookie',cookie(MCP_RETURN,auth.searchParams.get('state')+'.'+encodeURIComponent(dest.pathname+dest.search),FLOW_TTL));
+  return new Response(null,{status:303,headers});
+}
+export async function mcpDispatch(req,env,sessionId){
+  const url=new URL(req.url);
+  if(!configured(env,url))return problem('認証設定が完了していません',503);
+  try{
+    const s=await loadById(env,sessionId);
+    if(!s)return problem('Googleへの再接続が必要です',401);
+    if(req.method!=='GET'&&env.MCP_WRITE_ENABLED!=='1')return problem('ChatGPTからの変更は未有効化です',403);
+    if(url.pathname==='/api/reservations/create'&&req.method==='POST'){
+      const token=await access(env,s);if(!token)return problem('Googleへの再接続が必要です',401);
+      return ledger(req,env.DB,s.value.channel.id,(target,init)=>googleFetch(target,{...init,headers:{...init.headers,Authorization:'Bearer '+token}}),env.TEST_ONLY==='1');
+    }
+    if(url.pathname==='/api/youtube/liveBroadcasts'&&['GET','PUT','DELETE'].includes(req.method))return await proxy(req,env,url,s);
+    return problem('未対応の操作です',404);
+  }catch{return problem('認証または通信処理に失敗しました。時間をおいて再試行してください',503);}
 }
 export default {async fetch(req,env){
   const url=new URL(req.url), path=url.pathname;

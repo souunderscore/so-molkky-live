@@ -18,3 +18,10 @@ CREATE TABLE IF NOT EXISTS reservation_requests (
 );
 CREATE INDEX IF NOT EXISTS reservation_identity ON reservation_requests(channel_id,title,start_at,state);
 CREATE UNIQUE INDEX IF NOT EXISTS reservation_one_pending ON reservation_requests(channel_id) WHERE state='pending';
+
+-- Single-use, session-bound MCP change previews. No YouTube writes until apply.
+CREATE TABLE IF NOT EXISTS mcp_plans (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, channel_id TEXT NOT NULL,
+  plan TEXT NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mcp_plan_expiry ON mcp_plans(expires_at);
