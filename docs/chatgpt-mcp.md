@@ -45,3 +45,5 @@ one existing encrypted D1 session; revocation, logout or expiry disables access.
 The bridge accepts only GET on `/api/site-bridge/reservations`, has no write endpoint,
 and does not expose Google tokens or session identifiers. Apply the updated
 `worker/schema.sql` before deployment. Keep `MCP_WRITE_ENABLED=0` for this stage.
+
+Mobile form approval uses a fresh host-only, Secure, HttpOnly, SameSite=Strict CSRF cookie and matching hidden form token. Known foreign origins and cross-site submissions are rejected; Safari's null/omitted Origin is safe only with the matching token.

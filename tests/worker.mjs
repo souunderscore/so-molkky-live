@@ -90,17 +90,37 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
   const bridgeBase='/api/site-bridge/',listPath=bridgeBase+'reservations?date=2026-12-29',bearer={Authorization:'Bearer '+cfg.SITE_BRIDGE_SECRET};
   const list=()=>worker.fetch(new Request(origin+listPath,{headers:bearer}),cfg);
-  const postBridge=(path,originHeader=origin)=>worker.fetch(new Request(origin+bridgeBase+path,{method:'POST',headers:{Origin:originHeader,Cookie:sessionCookie}}),cfg);
+  const getBridgeForm=async(cookie='')=>{
+   const page=await worker.fetch(new Request(origin+bridgeBase+'connect',{headers:{Cookie:cookie}}),cfg);
+   assert.equal(page.status,200);
+   const csrf=(await page.text()).match(/name="csrf" value="([A-Za-z0-9_-]{43})"/)?.[1];
+   const set=page.headers.get('Set-Cookie');
+   assert.ok(csrf&&set.startsWith('__Host-so_live_bridge_csrf='+csrf)&&set.includes('HttpOnly')&&set.includes('SameSite=Strict'));
+   return {csrf,cookie:[cookie,set.split(';')[0]].filter(Boolean).join('; ')};
+  };
+  const submitBridge=(path,form,originHeader=origin,extra={},body)=>worker.fetch(new Request(origin+bridgeBase+path,{method:'POST',headers:{...(originHeader===null?{}:{Origin:originHeader}),Cookie:form.cookie,'Content-Type':'application/x-www-form-urlencoded',...extra},body:body??new URLSearchParams({csrf:form.csrf})}),cfg);
+  const postBridge=async(path,originHeader=origin)=>submitBridge(path,await getBridgeForm(sessionCookie),originHeader);
+  // iOS may send a null or no Origin on a top-level form POST. The cookie/form
+  // token must match even if the origin is absent; cross-site attempts still fail.
+  const loginForm=await getBridgeForm();
+  const login=await submitBridge('login',loginForm,'null',{'Sec-Fetch-Site':'same-origin'});
+  assert.equal(login.status,303);assert.equal(new URL(login.headers.get('Location')).origin,'https://accounts.google.com');
+  assert.ok(login.headers.getSetCookie().some(x=>x.startsWith('__Host-so_live_mcp_return=')));
+  const approvalForm=await getBridgeForm(sessionCookie);
+  assert.equal((await submitBridge('approve',approvalForm,'null',{'Sec-Fetch-Site':'cross-site'})).status,403);
+  assert.equal((await submitBridge('approve',approvalForm,'null',{},'csrf=wrong')).status,403);
+  assert.equal((await submitBridge('approve',{csrf:approvalForm.csrf,cookie:sessionCookie},'null')).status,403);
+
   assert.equal((await worker.fetch(new Request(origin+listPath),cfg)).status,401);
   assert.equal((await worker.fetch(new Request(origin+listPath,{headers:{Authorization:'Bearer '+'b'.repeat(64)}}),cfg)).status,401);
   assert.equal((await worker.fetch(new Request(origin+bridgeBase+'reservations',{method:'POST',headers:bearer}),cfg)).status,405);
   assert.equal((await list()).status,401);
   assert.equal((await postBridge('approve','https://evil.example')).status,403);
-  assert.equal((await postBridge('approve')).status,303);
+  assert.equal((await postBridge('approve','null')).status,303);
   const listed=await (await list()).json();
   assert.equal(listed.items.length,1);assert.equal(listed.items[0].title,'Existing broadcast');assert.equal(listed.writesEnabled,false);
   targetChannel='other';assert.equal((await (await list()).json()).items.length,0);targetChannel='channel';
-  assert.equal((await postBridge('revoke')).status,303);assert.equal((await list()).status,401);
+  assert.equal((await postBridge('revoke',null)).status,303);assert.equal((await list()).status,401);
   assert.equal((await postBridge('approve')).status,303);
   const testEnv={...cfg,TEST_ONLY:'1'};
   const rejectExisting=await worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts?id=abcdefghijk',{method:'DELETE',headers:{...headers,Cookie:sessionCookie}}),testEnv);

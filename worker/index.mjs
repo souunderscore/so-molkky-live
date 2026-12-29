@@ -256,7 +256,11 @@ export async function mcpLogin(req,env){
   if(!configured(env,url)||req.method!=='POST'||req.headers.get('Origin')!==url.origin)return problem('許可されていないアクセス',403);
   if(Number(req.headers.get('Content-Length')||0)>8000)return problem('不正な入力',400);
   const form=new URLSearchParams(await req.text()),dest=new URL(form.get('return')||'/',url.origin);
-  if(dest.origin!==url.origin||(dest.pathname!=='/oauth/authorize'&&!(url.pathname==='/api/site-bridge/login'&&dest.pathname==='/api/site-bridge/connect'&&!dest.search))||encodeURIComponent(dest.pathname+dest.search).length>3400)return problem('不正な認証先',400);
+  if(dest.origin!==url.origin||dest.pathname!=='/oauth/authorize'||encodeURIComponent(dest.pathname+dest.search).length>3400)return problem('不正な認証先',400);
+  return beginMcpLogin(req,env,dest);
+}
+// Only called after the relevant browser form's origin/CSRF validation.
+async function beginMcpLogin(req,env,dest){
   const response=await start(req,env),auth=new URL((await response.json()).url);
   const headers=new Headers({...safeHeaders,Location:auth.href});
   headers.append('Set-Cookie',response.headers.get('Set-Cookie'));
@@ -282,9 +286,31 @@ export async function mcpDispatch(req,env,sessionId){
 // independent secret, live session binding, and GET-only reservation access.
 const BRIDGE='/api/site-bridge/';
 const BRIDGE_ID='so-live-owner-site-v1';
+const BRIDGE_CSRF='__Host-so_live_bridge_csrf';
 const bridgeEscape=x=>String(x).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
-function bridgePage(body,status=200){
-  return new Response('<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SÖ Live × ChatGPT</title><style>body{font:16px system-ui;max-width:440px;margin:36px auto;padding:0 20px;color:#172b3a;line-height:1.65}button,a{font:inherit}button{width:100%;padding:14px;border:1px solid #a4b3be;border-radius:12px;background:#18364a;color:#fff;margin:8px 0}button.secondary{background:white;color:#172b3a}</style><h1>SÖ Live × ChatGPT</h1>'+body+'</html>',{status,headers:{...safeHeaders,'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://accounts.google.com"}});
+function bridgePage(body,status=200,csrf){
+  return new Response('<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SÖ Live × ChatGPT</title><style>body{font:16px system-ui;max-width:440px;margin:36px auto;padding:0 20px;color:#172b3a;line-height:1.65}button,a{font:inherit}button{width:100%;padding:14px;border:1px solid #a4b3be;border-radius:12px;background:#18364a;color:#fff;margin:8px 0}button.secondary{background:white;color:#172b3a}</style><h1>SÖ Live × ChatGPT</h1>'+body+'</html>',{status,headers:{...safeHeaders,'Referrer-Policy':'same-origin',...(csrf?{'Set-Cookie':cookie(BRIDGE_CSRF,csrf,FLOW_TTL).replace('SameSite=Lax','SameSite=Strict')} : {}),'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://accounts.google.com"}});
+}
+const bridgeRetry=(message,status=403)=>bridgePage('<p>'+bridgeEscape(message)+'</p><p><a href="'+BRIDGE+'connect">連携画面を開き直す</a></p>',status);
+const bridgeCsrfInput=csrf=>'<input type="hidden" name="csrf" value="'+csrf+'">';
+async function bridgeFormVerified(req,url){
+  if(req.method!=='POST')return false;
+  const origin=req.headers.get('Origin'),fetchSite=req.headers.get('Sec-Fetch-Site');
+  // Safari can omit Origin or send "null" under privacy/referrer settings.
+  // Reject a known foreign origin. Always require the unpredictable first-party
+  // form token AND its host-only, HttpOnly, SameSite=Strict cookie.
+  if((origin&&origin!=='null'&&origin!==url.origin)||(fetchSite&&fetchSite!=='same-origin'&&fetchSite!=='none'))return false;
+  if(!/^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers.get('Content-Type')||'')||Number(req.headers.get('Content-Length')||0)>8000)return false;
+  const token=readCookie(req,BRIDGE_CSRF);
+  if(!isKey(token))return false;
+  const body=await req.text();
+  if(body.length>8000)return false;
+  const form=new URLSearchParams(body);
+  return form.getAll('csrf').length===1&&form.get('csrf')===token&&[...form.keys()].every(k=>k==='csrf');
+}
+function clearBridgeCsrf(response){
+  response.headers.append('Set-Cookie',cookie(BRIDGE_CSRF,'',0).replace('SameSite=Lax','SameSite=Strict'));
+  return response;
 }
 async function bridgeAuthorized(req,env){
   const secret=env.SITE_BRIDGE_SECRET, bearer=req.headers.get('Authorization')||'';
@@ -329,26 +355,26 @@ async function bridge(req,env,url){
   }
   if(url.pathname===BRIDGE+'connect'&&req.method==='GET'){
     if(!env.SITE_BRIDGE_SECRET)return bridgePage('<p>連携の準備中です。</p>',503);
-    const s=await load(req,env);
-    if(!s)return bridgePage('<p>まずSÖ LiveのGoogleアカウントにログインしてください。</p><form method="post" action="'+BRIDGE+'login"><input type="hidden" name="return" value="'+BRIDGE+'connect"><button>Googleに接続する</button></form>');
+    const s=await load(req,env),csrf=random(),input=bridgeCsrfInput(csrf);
+    if(!s)return bridgePage('<p>まずSÖ LiveのGoogleアカウントにログインしてください。</p><form method="post" action="'+BRIDGE+'login">'+input+'<button>Googleに接続する</button></form>',200,csrf);
     const link=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
     const linked=link?.session_id===s.id;
     return bridgePage('<p>接続先：自分専用の SÖ Live 接続テスト（ChatGPT）</p><p>チャンネル：<strong>'+bridgeEscape(s.value.channel.title)+'</strong></p><p>許可するのは配信待機中の予約一覧の閲覧だけです。作成・編集・削除はできません。ログアウト・セッション期限切れで無効になります。</p>'+
-      (linked?'<p><strong>読み取り連携済み</strong>。ChatGPTへ戻り、予約一覧を取得してください。</p>':'<form method="post" action="'+BRIDGE+'approve"><button>予約の閲覧を許可する</button></form>')+
-      (link?'<form method="post" action="'+BRIDGE+'revoke"><button class="secondary">連携を解除する</button></form>':'')+'<p><a href="/">SÖ Liveに戻る</a></p>');
+      (linked?'<p><strong>読み取り連携済み</strong>。ChatGPTへ戻り、予約一覧を取得してください。</p>':'<form method="post" action="'+BRIDGE+'approve">'+input+'<button>予約の閲覧を許可する</button></form>')+
+      (link?'<form method="post" action="'+BRIDGE+'revoke">'+input+'<button class="secondary">連携を解除する</button></form>':'')+'<p><a href="/">SÖ Liveに戻る</a></p>',200,csrf);
   }
-  if(req.method!=='POST'||req.headers.get('Origin')!==url.origin)return problem('許可されていないアクセス',403);
-  if(url.pathname===BRIDGE+'login')return mcpLogin(req,env);
+  if(!await bridgeFormVerified(req,url))return bridgeRetry('セキュリティ確認ができませんでした。連携画面を開き直してください。');
+  if(url.pathname===BRIDGE+'login')return clearBridgeCsrf(await beginMcpLogin(req,env,new URL(BRIDGE+'connect',url.origin)));
   const s=await load(req,env);
-  if(!s)return problem('Googleへの再接続が必要です',401);
+  if(!s)return bridgeRetry('Googleへの再接続が必要です。',401);
   if(url.pathname===BRIDGE+'approve'){
-    if(!env.SITE_BRIDGE_SECRET||!await access(env,s))return problem('Googleへの再接続が必要です',401);
+    if(!env.SITE_BRIDGE_SECRET||!await access(env,s))return bridgeRetry('Googleへの再接続が必要です。',401);
     await env.DB.prepare('INSERT INTO site_bridge_links(id,session_id,linked_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, linked_at=excluded.linked_at').bind(BRIDGE_ID,s.id,epoch()).run();
-    return redirect(BRIDGE+'connect');
+    return clearBridgeCsrf(redirect(BRIDGE+'connect'));
   }
   if(url.pathname===BRIDGE+'revoke'){
     await env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).run();
-    return redirect(BRIDGE+'connect');
+    return clearBridgeCsrf(redirect(BRIDGE+'connect'));
   }
   return problem('未対応の操作です',404);
 }
