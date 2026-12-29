@@ -32,3 +32,16 @@ MCP_WRITE_ENABLED を設定しない／0 の場合は読み取りツールだけ
  
 Cloudflare のバージョン切り戻しでコードを戻せる。YouTube予約変更は元に戻らない。
 確定操作で通信結果が不明な場合は無条件に再実行しない。
+
+
+## iPhone: private Site MCP bridge
+The owner-private Site MCP exposes a read-only list of waiting reservations for a JST date.
+The server-side `SITE_BRIDGE_SECRET` is shared only between the Site and this Worker.
+The Site verifies the authenticated caller's verified email against its `SITE_OWNER_EMAIL`;
+the Worker never trusts a caller-supplied email or browser header for bridge requests.
+Use `/api/site-bridge/connect` on the production Worker to approve or revoke the
+link explicitly from an authenticated owner browser session. The link is bound to
+one existing encrypted D1 session; revocation, logout or expiry disables access.
+The bridge accepts only GET on `/api/site-bridge/reservations`, has no write endpoint,
+and does not expose Google tokens or session identifiers. Apply the updated
+`worker/schema.sql` before deployment. Keep `MCP_WRITE_ENABLED=0` for this stage.

@@ -1,5 +1,6 @@
 // Same-origin backend for SÖ Live. Google tokens never leave this Worker.
 import {ledger,markDeleted,markUpdated} from './reservations.mjs';
+import {makeMcpActions} from './mcp-actions.mjs';
 const SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
 const SESSION = '__Host-so_live_session', STATE = '__Host-so_live_oauth', MCP_RETURN = '__Host-so_live_mcp_return';
 const TTL = 30 * 86400, FLOW_TTL = 600;
@@ -139,7 +140,7 @@ async function callback(req,env,url){
     try {
       const split=returnCookie.indexOf('.'),savedState=returnCookie.slice(0,split),encoded=returnCookie.slice(split+1);
       const dest=new URL(decodeURIComponent(encoded),url.origin);
-      if(savedState===state&&dest.origin===url.origin&&dest.pathname==='/oauth/authorize')next=dest.pathname+dest.search;
+      if(savedState===state&&dest.origin===url.origin&&(dest.pathname==='/oauth/authorize'||(dest.pathname==='/api/site-bridge/connect'&&!dest.search)))next=dest.pathname+dest.search;
     }catch{}
     const response=redirect(next,true);
     response.headers.append('Set-Cookie',cookie(MCP_RETURN,'',0));
@@ -255,7 +256,7 @@ export async function mcpLogin(req,env){
   if(!configured(env,url)||req.method!=='POST'||req.headers.get('Origin')!==url.origin)return problem('許可されていないアクセス',403);
   if(Number(req.headers.get('Content-Length')||0)>8000)return problem('不正な入力',400);
   const form=new URLSearchParams(await req.text()),dest=new URL(form.get('return')||'/',url.origin);
-  if(dest.origin!==url.origin||dest.pathname!=='/oauth/authorize'||encodeURIComponent(dest.pathname+dest.search).length>3400)return problem('不正な認証先',400);
+  if(dest.origin!==url.origin||(dest.pathname!=='/oauth/authorize'&&!(url.pathname==='/api/site-bridge/login'&&dest.pathname==='/api/site-bridge/connect'&&!dest.search))||encodeURIComponent(dest.pathname+dest.search).length>3400)return problem('不正な認証先',400);
   const response=await start(req,env),auth=new URL((await response.json()).url);
   const headers=new Headers({...safeHeaders,Location:auth.href});
   headers.append('Set-Cookie',response.headers.get('Set-Cookie'));
@@ -277,6 +278,80 @@ export async function mcpDispatch(req,env,sessionId){
     return problem('未対応の操作です',404);
   }catch{return problem('認証または通信処理に失敗しました。時間をおいて再試行してください',503);}
 }
+// Mobile Site bridge: fixed owner-private client, explicit browser approval,
+// independent secret, live session binding, and GET-only reservation access.
+const BRIDGE='/api/site-bridge/';
+const BRIDGE_ID='so-live-owner-site-v1';
+const bridgeEscape=x=>String(x).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+function bridgePage(body,status=200){
+  return new Response('<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SÖ Live × ChatGPT</title><style>body{font:16px system-ui;max-width:440px;margin:36px auto;padding:0 20px;color:#172b3a;line-height:1.65}button,a{font:inherit}button{width:100%;padding:14px;border:1px solid #a4b3be;border-radius:12px;background:#18364a;color:#fff;margin:8px 0}button.secondary{background:white;color:#172b3a}</style><h1>SÖ Live × ChatGPT</h1>'+body+'</html>',{status,headers:{...safeHeaders,'Content-Type':'text/html; charset=utf-8','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://accounts.google.com"}});
+}
+async function bridgeAuthorized(req,env){
+  const secret=env.SITE_BRIDGE_SECRET, bearer=req.headers.get('Authorization')||'';
+  if(typeof secret!=='string'||!(/^[a-f0-9]{64}$/).test(secret)||!/^Bearer [a-f0-9]{64}$/.test(bearer))return false;
+  // HMAC verification avoids a variable-time comparison of the secret.
+  const signing=await crypto.subtle.importKey('raw',enc.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+  const supplied=await crypto.subtle.importKey('raw',enc.encode(bearer.slice(7)),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const data=enc.encode('so-live-site-bridge-v1');
+  return crypto.subtle.verify('HMAC',signing,await crypto.subtle.sign('HMAC',supplied,data),data);
+}
+function validBridgeDate(date){
+  if(!/^\d{4}-\d\d-\d\d$/.test(date))return false;
+  const d=new Date(date+'T00:00:00Z');return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===date;
+}
+async function bridge(req,env,url){
+  if(url.pathname===BRIDGE+'reservations'){
+    if(req.method!=='GET')return problem('閲覧専用です',405);
+    if(!await bridgeAuthorized(req,env))return problem('許可されていないアクセス',401);
+    const date=url.searchParams.get('date')||new Date(Date.now()+9*3600000).toISOString().slice(0,10);
+    const query=url.searchParams.get('query')||'';
+    if(!validBridgeDate(date)||query.length>100||[...url.searchParams.keys()].some(k=>!['date','query'].includes(k))||new Set(url.searchParams.keys()).size!==[...url.searchParams.keys()].length)return problem('日付または検索条件が不正です',400);
+    const link=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
+    const s=link?await loadById(env,link.session_id):null;
+    if(!s)return json({connected:false,code:'needs_connection'},401);
+    const actions=makeMcpActions({db:env.DB,origin:url.origin,sid:s.id,channel:s.value.channel.id,writesEnabled:false,
+      dispatch:async r=>{
+        // Recheck the link before each request so revocation stops subsequent pages.
+        const active=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
+        if(active?.session_id!==s.id||r.method!=='GET')return problem('接続が解除されました',401);
+        return mcpDispatch(r,env,s.id);
+      }});
+    try{
+      const result=await actions.list({date,query});
+      // Do not release results if access was revoked while the fetch was in progress.
+      const active=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
+      if(active?.session_id!==s.id||!await loadById(env,s.id))return json({connected:false,code:'needs_connection'},401);
+      return json({connected:true,date,channel:s.value.channel.title,...result});
+    }catch{
+      if(!await loadById(env,s.id))return json({connected:false,code:'needs_connection'},401);
+      return problem('予約一覧の取得に失敗しました。SÖ LiveでGoogle接続をご確認ください。',503);
+    }
+  }
+  if(url.pathname===BRIDGE+'connect'&&req.method==='GET'){
+    if(!env.SITE_BRIDGE_SECRET)return bridgePage('<p>連携の準備中です。</p>',503);
+    const s=await load(req,env);
+    if(!s)return bridgePage('<p>まずSÖ LiveのGoogleアカウントにログインしてください。</p><form method="post" action="'+BRIDGE+'login"><input type="hidden" name="return" value="'+BRIDGE+'connect"><button>Googleに接続する</button></form>');
+    const link=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
+    const linked=link?.session_id===s.id;
+    return bridgePage('<p>接続先：自分専用の SÖ Live 接続テスト（ChatGPT）</p><p>チャンネル：<strong>'+bridgeEscape(s.value.channel.title)+'</strong></p><p>許可するのは配信待機中の予約一覧の閲覧だけです。作成・編集・削除はできません。ログアウト・セッション期限切れで無効になります。</p>'+
+      (linked?'<p><strong>読み取り連携済み</strong>。ChatGPTへ戻り、予約一覧を取得してください。</p>':'<form method="post" action="'+BRIDGE+'approve"><button>予約の閲覧を許可する</button></form>')+
+      (link?'<form method="post" action="'+BRIDGE+'revoke"><button class="secondary">連携を解除する</button></form>':'')+'<p><a href="/">SÖ Liveに戻る</a></p>');
+  }
+  if(req.method!=='POST'||req.headers.get('Origin')!==url.origin)return problem('許可されていないアクセス',403);
+  if(url.pathname===BRIDGE+'login')return mcpLogin(req,env);
+  const s=await load(req,env);
+  if(!s)return problem('Googleへの再接続が必要です',401);
+  if(url.pathname===BRIDGE+'approve'){
+    if(!env.SITE_BRIDGE_SECRET||!await access(env,s))return problem('Googleへの再接続が必要です',401);
+    await env.DB.prepare('INSERT INTO site_bridge_links(id,session_id,linked_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, linked_at=excluded.linked_at').bind(BRIDGE_ID,s.id,epoch()).run();
+    return redirect(BRIDGE+'connect');
+  }
+  if(url.pathname===BRIDGE+'revoke'){
+    await env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).run();
+    return redirect(BRIDGE+'connect');
+  }
+  return problem('未対応の操作です',404);
+}
 export default {async fetch(req,env){
   const url=new URL(req.url), path=url.pathname;
   if(!path.startsWith('/auth/')&&!path.startsWith('/api/'))return env.ASSETS.fetch(req);
@@ -285,6 +360,7 @@ export default {async fetch(req,env){
     if(path==='/auth/callback'&&req.method==='GET'){
       try{return await callback(req,env,url);}catch{return redirect('/?auth=failed',true);}
     }
+    if(path.startsWith(BRIDGE))return await bridge(req,env,url);
     if(!sameOrigin(req,url))return problem('許可されていないアクセス',403);
     if(path==='/auth/start'&&req.method==='POST')return await start(req,env);
     if(path==='/auth/logout'&&req.method==='POST'){

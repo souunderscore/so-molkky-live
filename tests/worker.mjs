@@ -57,7 +57,7 @@ test('uncertain write is shared and cannot be cleared while in flight',async()=>
 });
 test('OAuth callback, encrypted storage, automatic token refresh and logout',async()=>{
  const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0, targetChannel='channel', targetStatus='ready', deletes=0;
- const cfg={...env,DB:db,TOKEN_ENCRYPTION_KEY:Buffer.alloc(32,1).toString('base64url')};
+ const cfg={...env,DB:db,TOKEN_ENCRYPTION_KEY:Buffer.alloc(32,1).toString('base64url'),SITE_BRIDGE_SECRET:'a'.repeat(64)};
  globalThis.fetch=async(url,init)=>{
   const u=String(url);
   if(u==='https://oauth2.googleapis.com/token'){
@@ -65,7 +65,7 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
    refreshes++;assert.equal(new URLSearchParams(init.body).get('refresh_token'),'test-refresh');return Response.json({access_token:'refreshed',expires_in:3600});
   }
   if(u.includes('/channels?'))return Response.json({items:[{id:'channel',snippet:{title:'Test channel'}}]});
-  if(u.includes('/liveBroadcasts?')&&init.method==='GET')return Response.json({items:[{id:'abcdefghijk',snippet:{channelId:targetChannel,title:'Existing broadcast'},status:{privacyStatus:'public',lifeCycleStatus:targetStatus}}]});
+  if(u.includes('/liveBroadcasts?')&&init.method==='GET')return Response.json({items:[{id:'abcdefghijk',snippet:{channelId:targetChannel,title:'Existing broadcast',scheduledStartTime:'2026-12-29T02:00:00Z'},status:{privacyStatus:'public',lifeCycleStatus:targetStatus}}]});
   if(u.includes('/liveBroadcasts?')&&init.method==='DELETE'){deletes++;return new Response(null,{status:204});}
   throw Error('Unexpected external request');
  };
@@ -88,6 +88,20 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   const session=()=>worker.fetch(new Request(origin+'/auth/session',{headers:{'X-SO-Live':'1',Cookie:sessionCookie}}),cfg);
   assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
   assert.equal((await (await session()).json()).connected,true);assert.equal(refreshes,1);
+  const bridgeBase='/api/site-bridge/',listPath=bridgeBase+'reservations?date=2026-12-29',bearer={Authorization:'Bearer '+cfg.SITE_BRIDGE_SECRET};
+  const list=()=>worker.fetch(new Request(origin+listPath,{headers:bearer}),cfg);
+  const postBridge=(path,originHeader=origin)=>worker.fetch(new Request(origin+bridgeBase+path,{method:'POST',headers:{Origin:originHeader,Cookie:sessionCookie}}),cfg);
+  assert.equal((await worker.fetch(new Request(origin+listPath),cfg)).status,401);
+  assert.equal((await worker.fetch(new Request(origin+listPath,{headers:{Authorization:'Bearer '+'b'.repeat(64)}}),cfg)).status,401);
+  assert.equal((await worker.fetch(new Request(origin+bridgeBase+'reservations',{method:'POST',headers:bearer}),cfg)).status,405);
+  assert.equal((await list()).status,401);
+  assert.equal((await postBridge('approve','https://evil.example')).status,403);
+  assert.equal((await postBridge('approve')).status,303);
+  const listed=await (await list()).json();
+  assert.equal(listed.items.length,1);assert.equal(listed.items[0].title,'Existing broadcast');assert.equal(listed.writesEnabled,false);
+  targetChannel='other';assert.equal((await (await list()).json()).items.length,0);targetChannel='channel';
+  assert.equal((await postBridge('revoke')).status,303);assert.equal((await list()).status,401);
+  assert.equal((await postBridge('approve')).status,303);
   const testEnv={...cfg,TEST_ONLY:'1'};
   const rejectExisting=await worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts?id=abcdefghijk',{method:'DELETE',headers:{...headers,Cookie:sessionCookie}}),testEnv);
   assert.equal(rejectExisting.status,403);
@@ -99,7 +113,7 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   targetChannel='channel';targetStatus='live';assert.equal((await remove()).status,403);
   assert.equal(deletes,0);targetStatus='ready';assert.equal((await remove()).status,204);assert.equal(deletes,1);
   const logout=await worker.fetch(new Request(origin+'/auth/logout',{method:'POST',headers:{...headers,Cookie:sessionCookie}}),cfg);
-  assert.equal(logout.status,200);assert.equal((await (await session()).json()).connected,false);
+  assert.equal(logout.status,200);assert.equal((await (await session()).json()).connected,false);assert.equal((await list()).status,401);
  }finally{globalThis.fetch=realFetch;db.raw.close();}
 });
 

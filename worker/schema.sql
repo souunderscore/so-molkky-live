@@ -25,3 +25,8 @@ CREATE TABLE IF NOT EXISTS mcp_plans (
   plan TEXT NOT NULL, expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mcp_plan_expiry ON mcp_plans(expires_at);
+
+-- Explicit, revocable read-only delegation to the owner-private mobile Site.
+CREATE TABLE IF NOT EXISTS site_bridge_links (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, linked_at INTEGER NOT NULL
+);
