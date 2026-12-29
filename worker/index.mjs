@@ -287,6 +287,7 @@ export async function mcpDispatch(req,env,sessionId){
 const BRIDGE='/api/site-bridge/';
 const BRIDGE_ID='so-live-owner-site-v1';
 const BRIDGE_UPDATE_ID='so-live-owner-site-update-v1';
+const BRIDGE_MANAGE_ID='so-live-owner-site-manage-v1';
 const BRIDGE_CSRF='__Host-so_live_bridge_csrf';
 const bridgeEscape=x=>String(x).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 function bridgePage(body,status=200,csrf){
@@ -333,21 +334,30 @@ async function updateGrant(env,s){
   const [read,write]=await Promise.all([bridgeLink(env,BRIDGE_ID),bridgeLink(env,BRIDGE_UPDATE_ID)]);
   return read?.session_id===s.id&&write?.session_id===s.id?write:null;
 }
+async function manageGrant(env,s){
+  const [read,write]=await Promise.all([bridgeLink(env,BRIDGE_ID),bridgeLink(env,BRIDGE_MANAGE_ID)]);
+  return read?.session_id===s.id&&write?.session_id===s.id?write:null;
+}
 async function limitedBridgeJson(req){
-  if(req.headers.get('Content-Type')?.split(';')[0].trim()!=='application/json'||Number(req.headers.get('Content-Length')||0)>16384)throw Error('invalid');
+  if(req.headers.get('Content-Type')?.split(';')[0].trim()!=='application/json'||Number(req.headers.get('Content-Length')||0)>196608)throw Error('invalid');
   const r=req.body?.getReader();if(!r)throw Error('invalid');
   let size=0,text='';const decoder=new TextDecoder();
-  for(;;){const {done,value}=await r.read();if(done)break;size+=value.byteLength;if(size>16384){await r.cancel();throw Error('invalid');}text+=decoder.decode(value,{stream:true});}
+  for(;;){const {done,value}=await r.read();if(done)break;size+=value.byteLength;if(size>196608){await r.cancel();throw Error('invalid');}text+=decoder.decode(value,{stream:true});}
   return JSON.parse(text+decoder.decode());
 }
 const objectOnly=x=>x&&typeof x==='object'&&!Array.isArray(x);
 const exactFields=(x,allowed)=>objectOnly(x)&&Object.keys(x).every(k=>allowed.includes(k));
-function validTitleUpdates(input){
-  return exactFields(input,['changes'])&&Array.isArray(input.changes)&&input.changes.length>=1&&input.changes.length<=10&&input.changes.every(c=>
-    exactFields(c,['action','id','title','scheduledStartTime'])&&c.action==='update'&&typeof c.id==='string'&&/^[\w-]{11}$/.test(c.id)&&
-    (c.title!==undefined||c.scheduledStartTime!==undefined)&&
-    (c.title===undefined||(typeof c.title==='string'&&c.title.trim().length>=1&&c.title.trim().length<=100))&&
-    (c.scheduledStartTime===undefined||(typeof c.scheduledStartTime==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?\+09:00$/.test(c.scheduledStartTime)&&Number.isFinite(Date.parse(c.scheduledStartTime))&&Date.parse(c.scheduledStartTime)>Date.now()&&new Date(Date.parse(c.scheduledStartTime)+32400000).toISOString().slice(0,16)===c.scheduledStartTime.slice(0,16))));
+const bridgeVideoId=v=>typeof v==='string'&&/^[\w-]{11}$/.test(v);
+const bridgeTitle=v=>typeof v==='string'&&v.trim().length>=1&&v.trim().length<=100;
+const bridgeStart=v=>typeof v==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?\+09:00$/.test(v)&&Number.isFinite(Date.parse(v))&&Date.parse(v)>Date.now()&&new Date(Date.parse(v)+32400000).toISOString().slice(0,16)===v.slice(0,16);
+function validBridgeChanges(input){
+  return exactFields(input,['changes'])&&Array.isArray(input.changes)&&input.changes.length>=1&&input.changes.length<=10&&input.changes.every(c=>{
+    if(!objectOnly(c))return false;
+    if(c.action==='update')return exactFields(c,['action','id','title','scheduledStartTime'])&&bridgeVideoId(c.id)&&(c.title!==undefined||c.scheduledStartTime!==undefined)&&(c.title===undefined||bridgeTitle(c.title))&&(c.scheduledStartTime===undefined||bridgeStart(c.scheduledStartTime));
+    if(c.action==='delete')return exactFields(c,['action','id'])&&bridgeVideoId(c.id);
+    if(c.action==='create')return exactFields(c,['action','title','scheduledStartTime','privacy','description'])&&bridgeTitle(c.title)&&bridgeStart(c.scheduledStartTime)&&['public','unlisted','private'].includes(c.privacy)&&(c.description===undefined||typeof c.description==='string'&&c.description.length<=4900);
+    return false;
+  });
 }
 async function bridgeUpdate(req,env,url,operation){
   if(req.method!=='POST')return problem('POSTのみ対応しています',405);
@@ -355,24 +365,33 @@ async function bridgeUpdate(req,env,url,operation){
   if(env.TEST_ONLY==='1')return problem('検証環境では無効です',403);
   if(url.search)return problem('不正なリクエストです',400);
   let args;try{args=await limitedBridgeJson(req);}catch{return problem('入力形式が不正です',400);}
-  if(operation==='preview'&&!validTitleUpdates(args))return problem('タイトル・開始時刻のみ、1〜10件の待機中予約を指定してください。時刻は+09:00付きで指定します。',400);
+  if(operation==='preview'&&!validBridgeChanges(args))return problem('1〜10件の作成・更新・削除を正しい形式で指定してください。時刻は+09:00付き、作成時は公開設定が必須です。',400);
   if(operation==='apply'&&(!exactFields(args,['planId','confirmed'])||args.confirmed!==true||typeof args.planId!=='string'||!/^[-a-f0-9]{36}$/.test(args.planId)))return problem('変更プレビューを確認したうえで承認してください',400);
   const link=await bridgeLink(env,BRIDGE_ID),s=link?await loadById(env,link.session_id):null;
   if(!s)return json({connected:false,code:'needs_connection'},401);
-  const grant=await updateGrant(env,s);
-  if(!grant)return json({code:'needs_update_permission',message:'SÖ Liveでタイトル・開始時刻の編集連携を許可してください。'},403);
-  const active=async()=>{const current=await updateGrant(env,s);return current?.linked_at===grant.linked_at&&!!await loadById(env,s.id);};
-  const actions=makeMcpActions({db:env.DB,origin:url.origin,sid:'site-update:'+s.id+':'+grant.linked_at,channel:s.value.channel.id,writesEnabled:true,
+  const [edit,manage]=await Promise.all([updateGrant(env,s),manageGrant(env,s)]);
+  const permission=(code,message)=>json({code,message},403);
+  if(operation==='preview'&&args.changes.some(c=>c.action==='update')&&!edit)return permission('needs_update_permission','SÖ Liveでタイトル・開始時刻の編集連携を許可してください。');
+  if(operation==='preview'&&args.changes.some(c=>c.action!=='update')&&!manage)return permission('needs_manage_permission','SÖ Liveで新規作成・削除の連携を許可してください。');
+  if(!edit&&!manage)return permission('needs_update_permission','SÖ Liveで編集・作成・削除の連携を許可してください。');
+  // Grant generations are part of the plan key; changing any grant invalidates old plans.
+  const active=async()=>{const [e,m]=await Promise.all([updateGrant(env,s),manageGrant(env,s)]);return e?.linked_at===edit?.linked_at&&m?.linked_at===manage?.linked_at&&!!await loadById(env,s.id);};
+  const actions=makeMcpActions({db:env.DB,origin:url.origin,sid:'site-manage:'+s.id+':'+(edit?.linked_at||'none')+':'+(manage?.linked_at||'none'),channel:s.value.channel.id,writesEnabled:true,
     dispatch:async r=>{
       const target=new URL(r.url);
-      if(target.origin!==url.origin||target.pathname!=='/api/youtube/liveBroadcasts'||!['GET','PUT'].includes(r.method)||!await active())return problem('許可されていない操作です',403);
-      if(r.method==='PUT'&&operation!=='apply')return problem('プレビューでは変更を行いません',403);
-      // This narrowly scoped path does not enable the direct MCP global write flag.
-      // proxy() checks owner, waiting state and updates the shared ledger.
+      if(target.origin!==url.origin||!await active())return problem('許可されていない操作です',403);
+      if(r.method!=='GET'&&operation!=='apply')return problem('プレビューでは変更を行いません',403);
       const current=await loadById(env,s.id);
       if(!current)return problem('接続が解除されました',401);
-      return proxy(r,env,target,current);
-    }});
+      if(target.pathname==='/api/youtube/liveBroadcasts'&&(r.method==='GET'||r.method==='PUT'&&edit||r.method==='DELETE'&&manage))return proxy(r,env,target,current);
+      if(target.pathname==='/api/reservations/create'&&r.method==='POST'&&manage){
+        const token=await access(env,current);if(!token)return problem('Googleへの再接続が必要です',401);
+        if(!await active())return problem('連携が解除されました',403);
+        // Use the existing shared ledger and duplicate/unknown-write locks.
+        return ledger(r,env.DB,current.value.channel.id,(target,init)=>googleFetch(target,{...init,headers:{...init.headers,Authorization:'Bearer '+token}}),false);
+      }
+      return problem('許可されていない操作です',403);
+    },checkLiveDuplicates:true});
   try{
     if(operation==='preview'){
       const plan=await actions.preview(args);
@@ -406,7 +425,7 @@ async function bridge(req,env,url){
       // Do not release results if access was revoked while the fetch was in progress.
       const active=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
       if(active?.session_id!==s.id||!await loadById(env,s.id))return json({connected:false,code:'needs_connection'},401);
-      return json({connected:true,date,channel:s.value.channel.title,...result,updateEnabled:env.TEST_ONLY!=='1'&&!!await updateGrant(env,s)});
+      return json({connected:true,date,channel:s.value.channel.title,...result,updateEnabled:env.TEST_ONLY!=='1'&&!!await updateGrant(env,s),manageEnabled:env.TEST_ONLY!=='1'&&!!await manageGrant(env,s)});
     }catch{
       if(!await loadById(env,s.id))return json({connected:false,code:'needs_connection'},401);
       return problem('予約一覧の取得に失敗しました。SÖ LiveでGoogle接続をご確認ください。',503);
@@ -419,9 +438,11 @@ async function bridge(req,env,url){
     const link=await env.DB.prepare('SELECT session_id FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID).first();
     const linked=link?.session_id===s.id;
     const editable=linked&&!!await updateGrant(env,s);
-    return bridgePage('<p>接続先：自分専用の SÖ Live 接続テスト（ChatGPT）</p><p>チャンネル：<strong>'+bridgeEscape(s.value.channel.title)+'</strong></p><p>閲覧と編集の許可は別です。編集は配信待機中のタイトル・開始時刻だけが対象で、ChatGPTで変更内容を確認してから実行します。作成・削除・公開設定変更はできません。ログアウト・セッション期限切れで無効になります。</p>'+
+    const manageable=linked&&!!await manageGrant(env,s);
+    return bridgePage('<p>接続先：自分専用の SÖ Live 接続テスト（ChatGPT）</p><p>チャンネル：<strong>'+bridgeEscape(s.value.channel.title)+'</strong></p><p>閲覧、タイトル・開始時刻の編集、新規作成・削除は個別に許可できます。配信待機中の本人チャンネルの予約だけが対象です。作成は公開設定を指定し、削除は元に戻せません。ChatGPTでプレビューし、明示的に承認してから実行します。ログアウト・セッション期限切れで無効になります。</p>'+
       (linked?'<p><strong>読み取り連携済み</strong>。ChatGPTへ戻り、予約一覧を取得してください。</p>':'<form method="post" action="'+BRIDGE+'approve">'+input+'<button>予約の閲覧を許可する</button></form>')+
       (linked&&env.TEST_ONLY!=='1'?(editable?'<p><strong>タイトル・開始時刻の編集連携済み</strong></p><form method="post" action="'+BRIDGE+'revoke-update">'+input+'<button class="secondary">編集連携だけ解除する</button></form>':'<form method="post" action="'+BRIDGE+'approve-update">'+input+'<button>タイトル・開始時刻の編集を許可する</button></form>'):'')+
+      (linked&&env.TEST_ONLY!=='1'?(manageable?'<p><strong>新規作成・削除連携済み</strong></p><form method="post" action="'+BRIDGE+'revoke-manage">'+input+'<button class="secondary">新規作成・削除連携だけ解除する</button></form>':'<p>削除した予約・配信URLを復元できないことがあります。</p><form method="post" action="'+BRIDGE+'approve-manage">'+input+'<button>配信予約の新規作成・削除を許可する</button></form>'):'')+
       (link?'<form method="post" action="'+BRIDGE+'revoke">'+input+'<button class="secondary">連携を解除する</button></form>':'')+'<p><a href="/">SÖ Liveに戻る</a></p>',200,csrf);
   }
   if(!await bridgeFormVerified(req,url))return bridgeRetry('セキュリティ確認ができませんでした。連携画面を開き直してください。');
@@ -430,7 +451,7 @@ async function bridge(req,env,url){
   if(!s)return bridgeRetry('Googleへの再接続が必要です。',401);
   if(url.pathname===BRIDGE+'approve'){
     if(!env.SITE_BRIDGE_SECRET||!await access(env,s))return bridgeRetry('Googleへの再接続が必要です。',401);
-    await env.DB.batch([env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_UPDATE_ID),env.DB.prepare('INSERT INTO site_bridge_links(id,session_id,linked_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, linked_at=excluded.linked_at').bind(BRIDGE_ID,s.id,epoch())]);
+    await env.DB.batch([env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_UPDATE_ID),env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_MANAGE_ID),env.DB.prepare('INSERT INTO site_bridge_links(id,session_id,linked_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, linked_at=excluded.linked_at').bind(BRIDGE_ID,s.id,epoch())]);
     return clearBridgeCsrf(redirect(BRIDGE+'connect'));
   }
   if(url.pathname===BRIDGE+'approve-update'){
@@ -443,8 +464,18 @@ async function bridge(req,env,url){
     await env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_UPDATE_ID).run();
     return clearBridgeCsrf(redirect(BRIDGE+'connect'));
   }
+  if(url.pathname===BRIDGE+'approve-manage'){
+    const read=await bridgeLink(env,BRIDGE_ID);
+    if(env.TEST_ONLY==='1'||!env.SITE_BRIDGE_SECRET||read?.session_id!==s.id||!await access(env,s))return bridgeRetry('先にこの端末で閲覧連携を許可してください。',403);
+    await env.DB.prepare('INSERT INTO site_bridge_links(id,session_id,linked_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, linked_at=excluded.linked_at').bind(BRIDGE_MANAGE_ID,s.id,Date.now()).run();
+    return clearBridgeCsrf(redirect(BRIDGE+'connect'));
+  }
+  if(url.pathname===BRIDGE+'revoke-manage'){
+    await env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_MANAGE_ID).run();
+    return clearBridgeCsrf(redirect(BRIDGE+'connect'));
+  }
   if(url.pathname===BRIDGE+'revoke'){
-    await env.DB.batch([env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_UPDATE_ID),env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID)]);
+    await env.DB.batch([env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_UPDATE_ID),env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_MANAGE_ID),env.DB.prepare('DELETE FROM site_bridge_links WHERE id=?').bind(BRIDGE_ID)]);
     return clearBridgeCsrf(redirect(BRIDGE+'connect'));
   }
   return problem('未対応の操作です',404);

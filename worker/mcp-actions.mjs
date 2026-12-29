@@ -19,7 +19,7 @@ function assertStart(s){if(!validStart(s)||Date.parse(s)<=Date.now())throw Error
 function assertPrivacy(p){if(!privacy.has(p))throw Error('公開設定が不正です。');return p;}
 function assertDescription(d){if(typeof d!=='string'||d.length>4900)throw Error('説明文は4900文字以内です。');return d;}
 function owns(b, channel){return vid(b?.id)&&b.snippet?.channelId===channel&&typeof b.snippet?.title==='string'&&!!b.status;}
-export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled}){
+export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled,checkLiveDuplicates=false}){
  const send=(path,method,body)=>dispatch(makeReq(origin,path,method,body));
  const get=async id=>{
    if(!vid(id))throw Error('動画IDが不正です。');
@@ -44,6 +44,19 @@ export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled}){
    items.sort((a,b)=>String(a.scheduledStartTime).localeCompare(String(b.scheduledStartTime)));
    return {items,hasMore:!!pageToken,timezone:'Asia/Tokyo',writesEnabled};
  };
+ // The ledger protects SÖ Live writes. Also check actual waiting reservations
+ // at preview and immediately before apply to reduce external Studio duplicates.
+ async function assertNoLiveDuplicates(plan){
+   if(!checkLiveDuplicates)return;
+   const creates=plan.filter(p=>p.action==='create');
+   if(!creates.length)return;
+   const current=await list();
+   if(current.hasMore)throw Error('一覧が不完全なため重複を確認できません。SÖ Liveで確認してください。');
+   for(const p of creates){
+     const s=p.body.snippet;
+     if(current.items.some(b=>b.title.trim()===s.title&&Date.parse(b.scheduledStartTime)===Date.parse(s.scheduledStartTime)))throw Error('同じタイトル・時刻の予約がすでに存在します。');
+   }
+ }
  const preview=async({changes})=>{
    if(!Array.isArray(changes)||!changes.length||changes.length>10)throw Error('1〜10件ずつ指定してください。');
    const seen=new Set(),createKeys=new Set(),plan=[],summary=[];
@@ -72,6 +85,7 @@ export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled}){
      plan.push({action:'update',id:b.id,snapshot:snapshot(b),body});
      summary.push({action:'update',before:{...before,...(c.description!==undefined?{description:s.description||''}:{})},after:{...before,title,scheduledStartTime,privacy:privacyStatus,...(c.description!==undefined?{description}:{})}});
    }
+   await assertNoLiveDuplicates(plan);
    const id=crypto.randomUUID();
    await db.batch([db.prepare('DELETE FROM mcp_plans WHERE expires_at<=?').bind(epoch()),db.prepare('INSERT INTO mcp_plans(id,session_id,channel_id,plan,expires_at) VALUES(?,?,?,?,?)').bind(id,sid,channel,JSON.stringify(plan),epoch()+600)]);
    return {planId:id,expiresInSeconds:600,writesEnabled,changes:summary,warning:'未実行です。変更内容・削除対象をユーザーに提示し、明示的な承認後のみ apply を実行してください。'};
@@ -83,6 +97,7 @@ export function makeMcpActions({db,origin,sid,channel,dispatch,writesEnabled}){
    const row=await db.prepare('DELETE FROM mcp_plans WHERE id=? AND session_id=? AND channel_id=? AND expires_at>? RETURNING plan').bind(planId,sid,channel,epoch()).first();
    if(!row)throw Error('確認内容が期限切れ・実行済みです。予約一覧を再取得してください。');
    const plan=JSON.parse(row.plan);
+   await assertNoLiveDuplicates(plan);
    // All existing targets are checked before any write. During execution check each again.
    for(const p of plan)if(p.id&&snapshot(await get(p.id))!==p.snapshot)throw Error('予約が確認時点から変更されています。変更内容を作り直してください。');
    const results=[];

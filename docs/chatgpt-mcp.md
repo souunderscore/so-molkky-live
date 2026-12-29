@@ -60,3 +60,15 @@ confirmation and rejects stale, already used or revoked plans. Only waiting vide
 on the linked owner channel may be edited; no create, delete, description or privacy changes
 can be requested. Existing video IDs and links are preserved. All tests use mocked
 Google/YouTube responses. The existing D1 table is reused; no migrations are needed.
+
+## Mobile Site: separate create/delete grant
+The owner may additionally allow creation/deletion on the same connect page, independently
+from title/time edits. Existing grants are not upgraded automatically. Preview accepts up to
+10 create/update/delete actions; new reservations require title, future JST start and explicit
+privacy, optional description. Existing video IDs must be selected from the actual list.
+Creation checks actual waiting reservations for duplicate title/time at preview and apply,
+then uses the shared create ledger (including its uncertainty lock). Deletion is irreversible;
+only explicitly approved, unchanged, owner-channel waiting videos are eligible.
+The plan is single-use and bound to the exact grant generations. Revoking either grant,
+relinking or signing out invalidates plans. No enabling of global MCP_WRITE_ENABLED is needed.
+Existing D1 tables are reused; no migration is required.

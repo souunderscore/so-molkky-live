@@ -56,7 +56,7 @@ test('uncertain write is shared and cannot be cleared while in flight',async()=>
  db.raw.close();
 });
 test('OAuth callback, encrypted storage, automatic token refresh and logout',async()=>{
- const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0, targetChannel='channel', targetStatus='ready', deletes=0, updates=0, title='Existing broadcast', startTime='2026-12-29T02:00:00Z';
+ const db=database(), realFetch=globalThis.fetch;let refreshes=0, exchanges=0, targetChannel='channel', targetStatus='ready', deletes=0, updates=0, creates=0, created=null, title='Existing broadcast', startTime='2026-12-29T02:00:00Z';
  const cfg={...env,DB:db,TOKEN_ENCRYPTION_KEY:Buffer.alloc(32,1).toString('base64url'),SITE_BRIDGE_SECRET:'a'.repeat(64)};
  globalThis.fetch=async(url,init)=>{
   const u=String(url);
@@ -65,9 +65,16 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
    refreshes++;assert.equal(new URLSearchParams(init.body).get('refresh_token'),'test-refresh');return Response.json({access_token:'refreshed',expires_in:3600});
   }
   if(u.includes('/channels?'))return Response.json({items:[{id:'channel',snippet:{title:'Test channel'}}]});
-  if(u.includes('/liveBroadcasts?')&&init.method==='GET')return Response.json({items:[{id:'abcdefghijk',snippet:{channelId:targetChannel,title,description:'keep original description',scheduledStartTime:startTime},status:{privacyStatus:'public',lifeCycleStatus:targetStatus}}]});
+  if(u.includes('/liveBroadcasts?')&&init.method==='GET'){
+   const items=[{id:'abcdefghijk',snippet:{channelId:targetChannel,title,description:'keep original description',scheduledStartTime:startTime},status:{privacyStatus:'public',lifeCycleStatus:targetStatus}},...(created?[created]:[])];
+   const id=new URL(u).searchParams.get('id');return Response.json({items:id?items.filter(b=>b.id===id):items});
+  }
+  if(u.includes('/liveBroadcasts?')&&init.method==='POST'){
+   creates++;const body=JSON.parse(init.body);assert.equal(body.status.privacyStatus,'private');assert.equal(body.contentDetails.enableAutoStart,false);
+   created={id:'abcdefghijm',snippet:{channelId:'channel',...body.snippet},status:{...body.status,lifeCycleStatus:'ready'}};return Response.json(created);
+  }
   if(u.includes('/liveBroadcasts?')&&init.method==='PUT'){updates++;const body=JSON.parse(new TextDecoder().decode(init.body));assert.equal(body.id,'abcdefghijk');assert.equal(body.snippet.description,'keep original description');assert.equal(body.status.privacyStatus,'public');title=body.snippet.title;startTime=body.snippet.scheduledStartTime;return Response.json({id:'abcdefghijk',snippet:{channelId:targetChannel,title,scheduledStartTime:startTime},status:{privacyStatus:'public',lifeCycleStatus:targetStatus}});}
-  if(u.includes('/liveBroadcasts?')&&init.method==='DELETE'){deletes++;return new Response(null,{status:204});}
+  if(u.includes('/liveBroadcasts?')&&init.method==='DELETE'){deletes++;if(new URL(u).searchParams.get('id')===created?.id)created=null;return new Response(null,{status:204});}
   throw Error('Unexpected external request');
  };
  try{
@@ -131,7 +138,7 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   assert.equal((await postBridge('approve-update','https://evil.example')).status,403);
   assert.equal((await postBridge('approve-update')).status,303);
   assert.equal((await (await list()).json()).updateEnabled,true);
-  assert.equal((await tool('preview',{changes:[{action:'delete',id:'abcdefghijk'}]})).status,400);
+  assert.equal((await tool('preview',{changes:[{action:'delete',id:'abcdefghijk'}]})).status,403);
   assert.equal((await tool('preview',{changes:[{action:'update',id:'abcdefghijk',privacy:'private'}]})).status,400);
   const p1=await (await tool('preview',change)).json();assert.ok(p1.planId);assert.equal(updates,0);
   assert.equal(p1.changes[0].before.title,'Existing broadcast');assert.equal(p1.changes[0].after.title,'対戦相手確定 vs SÖ');
@@ -155,6 +162,39 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   assert.equal((await (await tool('apply',{planId:p4.planId,confirmed:true})).json()).results[0].status,'success');
   assert.equal(updates,2);assert.equal(startTime,new Date(future).toISOString());
   assert.equal((await postBridge('revoke-update')).status,303);
+  const creation={action:'create',title:'【SÖ Liveテスト】 private mock',scheduledStartTime:future,privacy:'private',description:'mock only'};
+  assert.equal((await tool('preview',{changes:[creation]})).status,403);
+  assert.equal((await postBridge('approve-manage','https://evil.example')).status,403);
+  assert.equal((await postBridge('approve-manage')).status,303);
+  assert.equal((await (await list()).json()).manageEnabled,true);
+  assert.equal((await (await list()).json()).updateEnabled,false);
+  assert.equal((await tool('preview',change)).status,403);
+  assert.equal((await tool('preview',{changes:[{...creation,privacy:undefined}]})).status,400);
+  assert.equal((await tool('preview',{changes:[creation,creation]})).status,409);
+  const cp=await (await tool('preview',{changes:[creation]})).json();
+  assert.ok(cp.planId);assert.equal(cp.changes[0].after.privacy,'private');assert.equal(creates,0);
+  assert.equal((await tool('apply',{planId:cp.planId,confirmed:false})).status,400);
+  const cresult=await (await tool('apply',{planId:cp.planId,confirmed:true})).json();
+  assert.equal(cresult.results[0].status,'success');assert.equal(cresult.results[0].url,'https://www.youtube.com/watch?v=abcdefghijm');
+  assert.equal(creates,1);
+  assert.equal((await tool('apply',{planId:cp.planId,confirmed:true})).status,409);
+  assert.equal((await tool('preview',{changes:[creation]})).status,409);assert.equal(creates,1);
+  const dp=await (await tool('preview',{changes:[{action:'delete',id:'abcdefghijm'}]})).json();
+  assert.equal(dp.changes[0].before.title,creation.title);assert.equal(deletes,0);
+  assert.equal((await postBridge('revoke-manage')).status,303);
+  assert.equal((await tool('apply',{planId:dp.planId,confirmed:true})).status,403);assert.equal(deletes,0);
+  assert.equal((await postBridge('approve-manage')).status,303);
+  assert.equal((await tool('apply',{planId:dp.planId,confirmed:true})).status,409);assert.equal(deletes,0);
+  const dp2=await (await tool('preview',{changes:[{action:'delete',id:'abcdefghijm'}]})).json();
+  created.status.lifeCycleStatus='live';
+  assert.equal((await tool('apply',{planId:dp2.planId,confirmed:true})).status,409);assert.equal(deletes,0);
+  created.status.lifeCycleStatus='ready';
+  const dp3=await (await tool('preview',{changes:[{action:'delete',id:'abcdefghijm'}]})).json();
+  assert.equal((await (await tool('apply',{planId:dp3.planId,confirmed:true})).json()).results[0].status,'success');
+  assert.equal(deletes,1);assert.equal(created,null);
+  assert.equal((await tool('apply',{planId:dp3.planId,confirmed:true})).status,409);assert.equal(deletes,1);
+  assert.equal((await postBridge('revoke-manage')).status,303);
+  assert.equal((await (await list()).json()).manageEnabled,false);
   const testEnv={...cfg,TEST_ONLY:'1'};
   const rejectExisting=await worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts?id=abcdefghijk',{method:'DELETE',headers:{...headers,Cookie:sessionCookie}}),testEnv);
   assert.equal(rejectExisting.status,403);
@@ -164,7 +204,7 @@ test('OAuth callback, encrypted storage, automatic token refresh and logout',asy
   const remove=()=>worker.fetch(new Request(origin+'/api/youtube/liveBroadcasts?id=abcdefghijk',{method:'DELETE',headers:{...headers,Cookie:sessionCookie}}),cfg);
   targetChannel='other';assert.equal((await remove()).status,403);
   targetChannel='channel';targetStatus='live';assert.equal((await remove()).status,403);
-  assert.equal(deletes,0);targetStatus='ready';assert.equal((await remove()).status,204);assert.equal(deletes,1);
+  assert.equal(deletes,1);targetStatus='ready';assert.equal((await remove()).status,204);assert.equal(deletes,2);
   const logout=await worker.fetch(new Request(origin+'/auth/logout',{method:'POST',headers:{...headers,Cookie:sessionCookie}}),cfg);
   assert.equal(logout.status,200);assert.equal((await (await session()).json()).connected,false);assert.equal((await list()).status,401);
  }finally{globalThis.fetch=realFetch;db.raw.close();}
